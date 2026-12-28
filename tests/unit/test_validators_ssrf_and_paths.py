@@ -64,11 +64,16 @@ _STANDARD_NETWORKS = tuple(
         "http://%31%36%39.%32%35%34.%31%36%39.%32%35%34/",
         "http://%2531%2532%2537.0.0.1/",
         "http://１６９.２５４.１６９.２５４/",
-        # Loopback aliases, metadata domains, and DNS rebinding hosts
+        # Loopback aliases, metadata domains, IDNA dot separators, and DNS rebinding hosts
         "http://localhost/admin",
         "http://localhost./admin",
+        "http://localhost。/admin",
         "http://api.localhost:3000/",
         "http://metadata.google.internal/computeMetadata/v1/",
+        "http://metadata.google。internal/computeMetadata/v1/",
+        "http://169。254。169。254/latest/meta-data/",
+        "http://127｡0｡0｡1/",
+        "http://。/",
         "http://instance-data.ec2.internal/",
         "http://169.254.169.254.nip.io/",
         "http://127.0.0.1.sslip.io/",
@@ -207,6 +212,7 @@ def test_direct_validator_edge_cases() -> None:
     bad_root: object = ["not", "a", "dict"]
     assert validate_arguments_safety(bad_root) is not None  # type: ignore[arg-type]
     assert _resolve_target_ips("not:an:ipv6") == ([], True)
+    assert _resolve_target_ips("") == ([], True)
 
     import re
 
@@ -217,6 +223,63 @@ def test_direct_validator_edge_cases() -> None:
     # Anchored regex with trailing '$' matches exact 'prod' (without trailing newline)
     anchored = re.compile(r"^prod$")
     assert matches_regex_condition("prod", anchored, raw_pattern="^prod$", permissive=True) is True
+    # Grouped and alternated '$' anchors also reject trailing newlines
+    grouped = re.compile(r"^(dev$)")
+    assert matches_regex_condition("dev", grouped, raw_pattern="^(dev$)", permissive=True) is True
+    assert (
+        matches_regex_condition("dev\n", grouped, raw_pattern="^(dev$)", permissive=True) is False
+    )
+    alternated = re.compile(r"^(?:dev$|staging$)")
+    assert (
+        matches_regex_condition(
+            "staging\n", alternated, raw_pattern="^(?:dev$|staging$)", permissive=True
+        )
+        is False
+    )
+    # Character classes with literal '$' and escaped '\$' are preserved while end '$' is strict
+    char_class = re.compile(r"^[$a-z]+$")
+    assert (
+        matches_regex_condition("$dev", char_class, raw_pattern="^[$a-z]+$", permissive=True)
+        is True
+    )
+    assert (
+        matches_regex_condition("$dev\n", char_class, raw_pattern="^[$a-z]+$", permissive=True)
+        is False
+    )
+    leading_bracket_class = re.compile(r"^[]$]+$")
+    assert (
+        matches_regex_condition("]$", leading_bracket_class, raw_pattern="^[]$]+$", permissive=True)
+        is True
+    )
+    assert (
+        matches_regex_condition(
+            "]$\n", leading_bracket_class, raw_pattern="^[]$]+$", permissive=True
+        )
+        is False
+    )
+    escaped_dollar = re.compile(r"^price\$100$")
+    assert (
+        matches_regex_condition(
+            "price$100", escaped_dollar, raw_pattern=r"^price\$100$", permissive=True
+        )
+        is True
+    )
+    assert (
+        matches_regex_condition(
+            "price$100\n", escaped_dollar, raw_pattern=r"^price\$100$", permissive=True
+        )
+        is False
+    )
+    # Explicit inline MULTILINE (?m) preserves multiline semantics
+    from agentgate.policy.validators import compile_arg_regex
+
+    multiline_pat = compile_arg_regex(r"(?m)^dev$")
+    assert (
+        matches_regex_condition(
+            "dev\nother", multiline_pat, raw_pattern=r"(?m)^dev$", permissive=True
+        )
+        is True
+    )
     over_encoded = "prod"
     for _ in range(6):
         over_encoded = "".join(f"%{ord(ch):02x}" for ch in over_encoded)

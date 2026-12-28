@@ -206,14 +206,16 @@ rules:
     tools: ["deploy_*"]
     conditions:
       arg_matches:
-        env: "^dev$"
+        env: "^(?:dev$|staging$)"
     action: allow
 """
     engine = PolicyEngine.from_yaml(policy_yaml)
 
     assert engine.evaluate(_req("deploy_app", env="dev")).action is Action.ALLOW
-    # Trailing newline '$' bypass attempt on permissive allow rule is rejected
+    assert engine.evaluate(_req("deploy_app", env="staging")).action is Action.ALLOW
+    # Trailing newline '$' bypass attempt (including grouped/alternated '$') is rejected
     assert engine.evaluate(_req("deploy_app", env="dev\n")).action is Action.DENY
+    assert engine.evaluate(_req("deploy_app", env="staging\n")).action is Action.DENY
     # Unicode fullwidth homoglyph on permissive allow rule is rejected
     assert engine.evaluate(_req("deploy_app", env="ｄｅｖ")).action is Action.DENY
 

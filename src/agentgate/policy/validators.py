@@ -35,8 +35,6 @@ _OVERLONG_UTF8_RE = re.compile(
 )
 # Path traversal segment boundary: matches '..', '../...', '.../..', '..\...', etc.
 _PATH_TRAVERSAL_SEGMENT_RE = re.compile(r"(?:\A|[\\/])\.\.(?:[\\/]|$)")
-# Unescaped trailing '$' anchor check (to prevent Python's 'prod\n' newline match).
-_TRAILING_DOLLAR_RE = re.compile(r"(?<!\\)(?:\\\\)*\$\Z")
 # NAT64 well-known prefix (RFC 6052) embedding IPv4 in the bottom 32 bits.
 _NAT64_NETWORK = ipaddress.IPv6Network("64:ff9b::/96")
 # AWS EC2 IPv6 instance metadata endpoint.
@@ -91,18 +89,63 @@ def compile_tool_glob(pattern: str) -> re.Pattern[str]:
     return re.compile("".join(parts), re.DOTALL)
 
 
+def _rewrite_strict_dollar_anchors(pattern: str) -> str:
+    """Rewrite unescaped `$` anchors outside `[...]` character classes to `\\Z`."""
+    out: list[str] = []
+    idx = 0
+    length = len(pattern)
+    in_char_class = False
+    class_start_idx = -1
+
+    while idx < length:
+        ch = pattern[idx]
+        if ch == "\\" and idx + 1 < length:
+            out.append(pattern[idx : idx + 2])
+            idx += 2
+            continue
+
+        if in_char_class:
+            if ch == "]" and idx > class_start_idx:
+                in_char_class = False
+            out.append(ch)
+            idx += 1
+            continue
+
+        if ch == "[":
+            in_char_class = True
+            class_start_idx = idx + 2 if idx + 1 < length and pattern[idx + 1] == "^" else idx + 1
+            out.append(ch)
+            idx += 1
+            continue
+
+        if ch == "$":
+            out.append(r"\Z")
+            idx += 1
+            continue
+
+        out.append(ch)
+        idx += 1
+
+    return "".join(out)
+
+
 def compile_arg_regex(pattern: str) -> re.Pattern[str]:
-    """Validate and compile an argument regex pattern."""
+    """Validate and compile an argument regex pattern with strict `$` semantics."""
     if not pattern:
         raise ValueError("Regex pattern in 'arg_matches' must not be empty.")
     if len(pattern) > _MAX_REGEX_LENGTH:
         msg = f"Regex pattern exceeds maximum length of {_MAX_REGEX_LENGTH} characters."
         raise ValueError(msg)
     try:
-        return re.compile(pattern)
+        base = re.compile(pattern)
     except re.error as exc:
         msg = f"Invalid regex pattern '{pattern}': {exc}"
         raise ValueError(msg) from exc
+
+    if base.flags & re.MULTILINE:
+        return base
+    strict_pattern = _rewrite_strict_dollar_anchors(pattern)
+    return re.compile(strict_pattern) if strict_pattern != pattern else base
 
 
 def parse_cidr_network(cidr: str) -> IPNetwork:
@@ -250,15 +293,16 @@ def path_within_prefixes(raw_value: Any, normalized_prefixes: Sequence[str]) -> 
 
 
 def _regex_search_strict(pattern: re.Pattern[str], candidate: str, *, raw_pattern: str) -> bool:
-    """Match `pattern` against `candidate` without Python's trailing-newline `$` bypass."""
-    match = pattern.search(candidate)
-    if match is None:
-        return False
-    if _TRAILING_DOLLAR_RE.search(raw_pattern) and candidate.endswith("\n"):
-        # Python's '$' without MULTILINE still matches right before a final '\n'.
-        if match.end() != len(candidate):
-            return False
-    return True
+    """Match `pattern` against `candidate` with strict `$` end-of-string semantics."""
+    if (
+        candidate.endswith("\n")
+        and not (pattern.flags & re.MULTILINE)
+        and pattern.pattern == raw_pattern
+    ):
+        strict_pattern = _rewrite_strict_dollar_anchors(raw_pattern)
+        if strict_pattern != raw_pattern:
+            return re.compile(strict_pattern, pattern.flags).search(candidate) is not None
+    return pattern.search(candidate) is not None
 
 
 def matches_regex_condition(
@@ -510,35 +554,47 @@ def _resolve_target_ips(host: str) -> tuple[list[IPAddress], bool]:
             return [], True
         return _expand_ipv6_embedded(ipv6_addr), False
 
-    # 2. Check known DNS-rebinding / metadata / loopback hostnames.
-    if host == "localhost" or host.endswith(".localhost"):
-        return [ipaddress.IPv4Address("127.0.0.1"), ipaddress.IPv6Address("::1")], False
-    if host in _BLOCKED_REBINDING_HOSTS or host.endswith(_BLOCKED_REBINDING_SUFFIXES):
+    # 2. Canonicalize via IDNA (converting Unicode label separators like '。' to '.')
+    #    and strip any trailing DNS root dot before applying hostname or IP checks.
+    try:
+        canonical_host = host.encode("idna").decode("ascii").lower()
+    except UnicodeError:
+        return [], True
+    if canonical_host.endswith("."):
+        canonical_host = canonical_host[:-1]
+    if not canonical_host:
         return [], True
 
-    # 3. Try standard or `inet_aton` IPv4 literal (decimal, octal, hex, shortened).
-    ipv4_addr = _parse_inet_aton_ipv4(ip_candidate)
+    # 3. Check known DNS-rebinding / metadata / loopback hostnames.
+    if canonical_host == "localhost" or canonical_host.endswith(".localhost"):
+        return [ipaddress.IPv4Address("127.0.0.1"), ipaddress.IPv6Address("::1")], False
+    if canonical_host in _BLOCKED_REBINDING_HOSTS or canonical_host.endswith(
+        _BLOCKED_REBINDING_SUFFIXES
+    ):
+        return [], True
+
+    # 4. Try standard or `inet_aton` IPv4 literal (decimal, octal, hex, shortened).
+    ipv4_addr = _parse_inet_aton_ipv4(canonical_host)
     if ipv4_addr is not None:
         return [ipv4_addr], False
 
     # If every dot-separated token looked numeric (e.g. invalid octal `08.0.0.1` or `999.1.1.1`),
     # fail closed rather than treating it as a hostname.
-    if _looks_like_numeric_ip(ip_candidate):
+    if _looks_like_numeric_ip(canonical_host):
         return [], True
 
-    # 4. Validate standard DNS hostname syntax and scan for embedded IPv4 octets.
-    try:
-        ascii_host = host.encode("idna").decode("ascii")
-    except UnicodeError:
+    # 5. Validate standard DNS hostname syntax and scan for embedded IPv4 octets.
+    if any(ch not in "abcdefghijklmnopqrstuvwxyz0123456789-." for ch in canonical_host):
         return [], True
-    if any(ch not in "abcdefghijklmnopqrstuvwxyz0123456789-." for ch in ascii_host):
-        return [], True
-    if ".." in ascii_host or ascii_host.startswith("-") or ascii_host.endswith("-"):
-        return [], True
-    if "." not in ascii_host or ascii_host.rsplit(".", 1)[-1].isdigit():
+    if (
+        canonical_host.startswith("-")
+        or canonical_host.endswith("-")
+        or "." not in canonical_host
+        or canonical_host.rsplit(".", 1)[-1].isdigit()
+    ):
         return [], True
 
-    embedded = _extract_embedded_dns_ipv4s(ascii_host)
+    embedded = _extract_embedded_dns_ipv4s(canonical_host)
     return list(embedded), False
 
 
