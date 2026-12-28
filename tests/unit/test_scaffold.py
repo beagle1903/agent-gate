@@ -32,9 +32,9 @@ def test_fail_closed_policy_engine_denies_by_default() -> None:
 
 
 def test_approval_outcomes_cover_fail_closed_states() -> None:
-    assert ApprovalOutcome.DENIED == "denied"
-    assert ApprovalOutcome.TIMEOUT == "timeout"
-    assert ApprovalOutcome.APPROVED == "approved"
+    assert ApprovalOutcome.DENIED.value == "denied"
+    assert ApprovalOutcome.TIMEOUT.value == "timeout"
+    assert ApprovalOutcome.APPROVED.value == "approved"
 
 
 def test_starter_policy_yaml_is_valid_and_default_deny() -> None:
