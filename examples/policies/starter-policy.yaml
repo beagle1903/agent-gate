@@ -1,0 +1,28 @@
+version: "1"
+default_action: deny
+
+rules:
+  - id: allow-readonly-cloud
+    tools: ["aws_s3_list*", "aws_ec2_describe*", "k8s_get_*"]
+    action: allow
+
+  - id: approve-destructive-k8s
+    tools: ["k8s_delete_*", "k8s_apply_*"]
+    conditions:
+      arg_matches:
+        namespace: "^(prod|production)$"
+    action: require_approval
+    reason: "Production Kubernetes mutations require human approval."
+
+  - id: block-iam-escalation
+    tools: ["aws_iam_create_access_key", "aws_iam_attach_*"]
+    action: deny
+    reason: "IAM privilege modification is prohibited for autonomous agents."
+
+  - id: block-ssrf-private-ips
+    tools: ["http_fetch", "curl_*"]
+    conditions:
+      arg_blocks_cidr:
+        url: ["169.254.169.254/32", "10.0.0.0/8", "127.0.0.0/8"]
+    action: deny
+    reason: "Requests to cloud metadata or internal networks are blocked."
