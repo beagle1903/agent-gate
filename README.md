@@ -83,6 +83,95 @@ rules:
 
 ---
 
+## Policy Reference & Security Controls
+
+All YAML policies are parsed with `yaml.SafeLoader`, reject duplicate YAML keys and unknown fields (`extra="forbid"`), and require `default_action: deny`. If a policy file fails validation—or an unexpected error occurs during evaluation—AgentGate fails closed (`Action.DENY`).
+
+### Evaluation Precedence
+
+1. **Global Zero-Trust Input Guardrails:** Before matching any rule, `PolicyEngine` validates the `ToolRequest` for safe ASCII tool identifiers, bounded argument nesting depth (max 16), finite JSON scalar types, null-byte absence (`\x00`, `%00`), and path traversal payloads (`../`, `..\`, URL-encoded, double-encoded, Unicode NFKC, and overlong UTF-8 sequences). Any violation immediately returns `deny`.
+2. **Explicit `deny` Wins:** All matching rules with `action: deny` are evaluated first in declaration order and always override `allow`, `dry_run`, or `require_approval` rules.
+3. **First Matching Non-Deny Rule:** If no `deny` rule matches, the first matching `require_approval`, `dry_run`, or `allow` rule in declaration order determines the decision.
+4. **Default Deny:** Unmatched tool calls return `default_action` (`deny`).
+
+### Supported Rule Fields & Conditions
+
+#### 1. Tool Glob Matching (`tools`)
+
+Matches tool names deterministically and case-sensitively across platforms using `*` (zero or more characters) and `?` (exact single character):
+
+```yaml
+rules:
+  - id: dry-run-terraform
+    tools: ["terraform_apply_*", "terraform_plan_?"]
+    action: dry_run
+    reason: "Simulate infrastructure mutations in dry-run mode."
+```
+
+#### 2. Regex Argument Matching (`conditions.arg_matches`)
+
+Matches string arguments against pre-compiled regular expressions using asymmetric zero-trust normalization:
+- On permissive rules (`allow`, `dry_run`), both the exact input and its NFKC-normalized form must match (preventing homoglyph or trailing-newline `$` smuggling).
+- On restrictive rules (`deny`, `require_approval`), matching any raw, URL-decoded, or NFKC-normalized form triggers the restriction.
+
+```yaml
+rules:
+  - id: approve-prod-mutations
+    tools: ["k8s_delete_*", "k8s_apply_*"]
+    conditions:
+      arg_matches:
+        namespace: "^(prod|production)$"
+    action: require_approval
+    reason: "Production Kubernetes mutations require human approval."
+```
+
+#### 3. CIDR & SSRF Blocking (`conditions.arg_blocks_cidr`)
+
+Valid only on `action: deny` rules. Parses `http`/`https` URLs and bare host/IP arguments, normalizing IPv4/IPv6 targets before checking blocked CIDRs. Blocks missing or malformed targets, non-HTTP(S) schemes (`file://`, `gopher://`), URL authority `@` tricks, octal/hex/integer/shortened `inet_aton` IPv4 forms, URL-encoded/NFKC-encoded IPs, IPv6 loopback/link-local (`::1`, `fe80::/10`, AWS IMDSv6 `fd00:ec2::254`), embedded IPv4-in-IPv6 transitions (`::ffff:0:0/96`, 6to4, Teredo, NAT64), dotless internal service names, and DNS-rebinding domains (`localhost`, `*.internal`, `*.nip.io`, `*.sslip.io`, `*.rbndr.us`, embedded-IP labels):
+
+```yaml
+rules:
+  - id: block-ssrf-private-ips
+    tools: ["http_fetch", "curl_*"]
+    conditions:
+      arg_blocks_cidr:
+        url: ["169.254.169.254/32", "10.0.0.0/8", "127.0.0.0/8", "192.168.0.0/16"]
+    action: deny
+    reason: "Requests to cloud metadata or internal networks are blocked."
+```
+
+#### 4. Lexical Path Prefix Containment (`conditions.arg_path_prefixes`)
+
+Restricts file or resource path arguments to normalized absolute POSIX directory prefixes (enforcing strict path-segment boundaries so `/workspace/app` never matches `/workspace/app-secrets`, while rejecting backslashes, percent-encoding, control characters, and `..` traversal):
+
+```yaml
+rules:
+  - id: allow-workspace-reads
+    tools: ["fs_read_file"]
+    conditions:
+      arg_path_prefixes:
+        path: ["/workspace/app", "/tmp/agent-sandbox"]
+    action: allow
+```
+
+#### 5. Strict Argument Key Schemas (`conditions.allowed_args` & `conditions.required_args`)
+
+Enforces required argument keys and rejects unexpected extra fields injected by an untrusted LLM:
+
+```yaml
+rules:
+  - id: allow-scoped-s3-list
+    tools: ["aws_s3_list_objects"]
+    conditions:
+      required_args: ["bucket"]
+      allowed_args: ["bucket", "prefix", "max_keys"]
+      arg_matches:
+        bucket: "^company-public-[a-z0-9-]+$"
+    action: allow
+```
+
+---
+
 ## Repository Structure
 
 ```text
