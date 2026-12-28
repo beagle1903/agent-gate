@@ -172,6 +172,51 @@ rules:
 
 ---
 
+## Tamper-Evident Audit Logging (`agentgate.audit`)
+
+Every tool invocation (whether `allow`, `deny`, `dry_run`, or `require_approval`) is recorded as a single canonical, newline-terminated JSON line in an append-only JSONL file with explicit `os.fsync` and a single-writer lock.
+
+### Hash Chaining & Record Format
+
+Each record commits to its own canonical payload and the previous record's `record_hash` (starting from the 64-zero genesis hash):
+
+```text
+record_hash = sha256(b"agentgate.audit.v1\n" + canonical_json(record without record_hash))
+```
+
+Example JSONL record:
+
+```json
+{"agent_id":"agent-001","approver":null,"args_sha256":"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855","decision":"deny","matched_rule_id":"block-metadata-ssrf","prev_hash":"0000000000000000000000000000000000000000000000000000000000000000","record_hash":"...","redacted_args_preview":"{\"url\":\"http://169.254.169.254/latest/meta-data/\"}","session_id":"sess-001","timestamp":"2026-01-01T12:00:00.000000Z","tool_name":"http_request"}
+```
+
+Security controls enforced by `JsonlAuditLogger`:
+
+- **Credential Redaction:** Sensitive argument keys (`password`, `api_key`, `token`, `secret`, etc.), known credential formats (AWS, GitHub, Slack, Google, Stripe, OpenAI, JWT, PEM private keys, URL userinfo, Bearer/Basic headers), and high-entropy tokens are masked as `[REDACTED]` in `redacted_args_preview` while preserving the full canonical argument digest in `args_sha256`.
+- **Fail-Closed Persistence:** Any serialization, lock, or disk write failure raises an explicit `AuditError` (rolling back partial writes and disabling the logger) so an unauditable tool call never reaches an upstream tool.
+- **Chain Resumption & Offline Verification:** Reopening an existing log verifies and resumes from its last `record_hash`. Use `verify_audit_log(path, expected_head_hash=...)` to detect modified fields, deleted or reordered lines, spliced logs, incomplete writes, or tail rollbacks:
+
+```python
+from agentgate.audit import JsonlAuditLogger, verify_audit_log
+from agentgate.types import Action, Decision, ToolRequest
+
+with JsonlAuditLogger("audit.jsonl") as logger:
+    record = logger.record(
+        ToolRequest(
+            tool_name="aws_s3_list_objects",
+            arguments={"bucket": "company-public-docs"},
+            session_id="sess-001",
+            agent_id="agent-001",
+        ),
+        Decision(action=Action.ALLOW, rule_id="allow-scoped-s3-list"),
+    )
+
+report = verify_audit_log("audit.jsonl", expected_head_hash=record.record_hash)
+report.raise_if_invalid()
+```
+
+---
+
 ## Repository Structure
 
 ```text
