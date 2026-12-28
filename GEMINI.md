@@ -79,6 +79,7 @@ When building v0.1, follow this sequence and verify tests at each step:
 
 ## 7. Coding & PR Conventions
 
+- **One PR per Ticket:** Every GitHub issue/ticket MUST be implemented on its own dedicated branch (e.g., `feat/issue-<id>-<short-name>`) and opened as a separate Pull Request referencing `Closes #<id>`. Never commit ticket implementations directly to `main` or bundle multiple tickets into one PR.
 - Prefer explicit error handling over silent fallbacks.
 - Keep policy evaluation pure and benchmarkable.
 - Document every new policy condition or security control in `README.md` with a concrete YAML example.
