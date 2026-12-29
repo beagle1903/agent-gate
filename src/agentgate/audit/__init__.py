@@ -1,31 +1,39 @@
-"""Append-only, hash-chained JSONL audit logger."""
+"""Append-only, hash-chained JSONL audit logger.
+
+Every tool invocation (allowed or denied) is recorded as a canonical JSON line
+whose ``record_hash`` commits to its contents and to the previous record's
+hash, making modification, deletion, insertion, and reordering detectable via
+:func:`verify_audit_log`.
+"""
 
 from __future__ import annotations
 
-from datetime import datetime
 from typing import Protocol
 
-from pydantic import BaseModel, ConfigDict
-
-from agentgate.types import Action
-
-
-class AuditRecord(BaseModel):
-    """Structured tamper-evident audit record for every tool invocation."""
-
-    model_config = ConfigDict(extra="forbid", frozen=True)
-
-    timestamp: datetime
-    session_id: str
-    agent_id: str
-    tool_name: str
-    args_sha256: str
-    redacted_args_preview: str
-    matched_rule_id: str | None
-    decision: Action
-    approver: str | None = None
-    prev_hash: str
-    record_hash: str
+from agentgate.audit.exceptions import (
+    AuditChainError,
+    AuditError,
+    AuditLockError,
+    AuditSerializationError,
+    AuditVerificationError,
+    AuditWriteError,
+)
+from agentgate.audit.logger import JsonlAuditLogger
+from agentgate.audit.records import (
+    GENESIS_HASH,
+    AuditRecord,
+    build_audit_record,
+    canonical_record_line,
+    compute_record_hash,
+    hash_arguments,
+)
+from agentgate.audit.redaction import REDACTED, build_args_preview, redact_text
+from agentgate.audit.verify import (
+    AuditVerificationReport,
+    IssueKind,
+    VerificationIssue,
+    verify_audit_log,
+)
 
 
 class AuditLogger(Protocol):
@@ -36,4 +44,26 @@ class AuditLogger(Protocol):
         ...
 
 
-__all__ = ["AuditLogger", "AuditRecord"]
+__all__ = [
+    "GENESIS_HASH",
+    "REDACTED",
+    "AuditChainError",
+    "AuditError",
+    "AuditLockError",
+    "AuditLogger",
+    "AuditRecord",
+    "AuditSerializationError",
+    "AuditVerificationError",
+    "AuditVerificationReport",
+    "AuditWriteError",
+    "IssueKind",
+    "JsonlAuditLogger",
+    "VerificationIssue",
+    "build_args_preview",
+    "build_audit_record",
+    "canonical_record_line",
+    "compute_record_hash",
+    "hash_arguments",
+    "redact_text",
+    "verify_audit_log",
+]

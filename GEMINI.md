@@ -81,6 +81,7 @@ When building v0.1, follow this sequence and verify tests at each step:
 
 - **One PR per Ticket:** Every GitHub issue/ticket MUST be implemented on its own dedicated branch (e.g., `feat/issue-<id>-<short-name>`) and opened as a separate Pull Request referencing `Closes #<id>`. Never commit ticket implementations directly to `main` or bundle multiple tickets into one PR.
 - **CI Required on Every PR:** Every PR MUST pass all CI steps (`ruff check`, `ruff format --check`, `mypy`, unit tests with coverage, and adversarial security tests) before merging.
+- **Resolve Handled PR Comments:** Whenever a PR review comment is addressed (fixed and replied to inline), resolve the corresponding review thread on GitHub.
 - Prefer explicit error handling over silent fallbacks.
 - Keep policy evaluation pure and benchmarkable.
 - Document every new policy condition or security control in `README.md` with a concrete YAML example.
