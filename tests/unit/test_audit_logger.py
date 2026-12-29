@@ -399,6 +399,8 @@ def test_logger_fail_closed_on_open_and_write_errors(
 ) -> None:
     with pytest.raises(ValueError, match="preview_max_chars"):
         JsonlAuditLogger(tmp_path / "x.jsonl", preview_max_chars=10)
+    with pytest.raises(ValueError, match="preview_max_chars"):
+        JsonlAuditLogger(tmp_path / "x.jsonl", preview_max_chars=MAX_RECORD_BYTES + 1)
 
     # Parent is a file, not a directory -> AuditWriteError
     blocker = tmp_path / "not_a_dir"
@@ -429,6 +431,44 @@ def test_logger_fail_closed_on_open_and_write_errors(
     with pytest.raises(AuditWriteError, match="cannot open audit log"):
         JsonlAuditLogger(tmp_path / "openfail.jsonl")
     monkeypatch.setattr(os, "open", real_open)
+
+    # Oversized record rejected before writing (even when preview_max_chars is at the ceiling)
+    oversized_log = tmp_path / "oversized_record.jsonl"
+    with JsonlAuditLogger(oversized_log, preview_max_chars=MAX_RECORD_BYTES) as logger:
+        huge_record = build_audit_record(
+            _make_request(tool_name="t_big"),
+            Decision(action=Action.ALLOW, rule_id="r1"),
+            prev_hash=GENESIS_HASH,
+            timestamp=datetime(2026, 1, 1, tzinfo=UTC),
+        ).model_copy(update={"redacted_args_preview": "x" * MAX_RECORD_BYTES})
+        huge_record = huge_record.model_copy(
+            update={"record_hash": compute_record_hash(huge_record)}
+        )
+        with pytest.raises(AuditSerializationError, match="exceeds maximum size"):
+            logger.append(huge_record)
+        # Logger remains healthy and log remains empty/valid
+        ok_rec = logger.record(_make_request(tool_name="t_ok"), Decision(action=Action.ALLOW))
+        assert ok_rec.prev_hash == GENESIS_HASH
+    assert verify_audit_log(oversized_log).record_count == 1
+
+    # Directory fsync is invoked for newly created parent dirs and newly created audit log
+    synced_dirs: list[Path] = []
+    monkeypatch.setattr("agentgate.audit.logger._fsync_dir", synced_dirs.append)
+    deep_log = tmp_path / "new_a" / "new_b" / "audit.jsonl"
+    with JsonlAuditLogger(deep_log):
+        pass
+    assert (tmp_path / "new_a" / "new_b") in synced_dirs
+    assert (tmp_path / "new_a") in synced_dirs
+    assert tmp_path in synced_dirs
+
+    # Failing directory fsync on new file closes fd, releases lock, and raises AuditWriteError
+    def _fail_fsync(_: Path) -> None:
+        raise OSError(5, "I/O error")
+
+    monkeypatch.setattr("agentgate.audit.logger._fsync_dir", _fail_fsync)
+    with pytest.raises(AuditWriteError, match="cannot open audit log"):
+        JsonlAuditLogger(tmp_path / "fsync_fail.jsonl")
+    monkeypatch.undo()
 
     # Write to closed logger raises AuditWriteError
     closed_logger = JsonlAuditLogger(tmp_path / "closed.jsonl")

@@ -219,6 +219,7 @@ def test_secrets_never_logged_in_plaintext(tmp_path: Path) -> None:
                     "pem": synthetic_secrets[10],
                     "card": synthetic_secrets[11],
                     "header": "Authorization: Bearer tok_synthetic_bearer_value_999",
+                    "short_basic": "Basic dTpw",
                     "inline": "secret=inline_synthetic_secret_value",
                     "safe_field": "visible-metadata",
                 },
@@ -232,6 +233,7 @@ def test_secrets_never_logged_in_plaintext(tmp_path: Path) -> None:
     for secret in synthetic_secrets:
         assert secret not in raw_log
     assert "tok_synthetic_bearer_value_999" not in raw_log
+    assert "dTpw" not in raw_log
     assert "inline_synthetic_secret_value" not in raw_log
     assert "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcw" not in raw_log
     assert "visible-metadata" in raw_log

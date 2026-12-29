@@ -65,8 +65,9 @@ _SECRET_PATTERNS: Final[tuple[re.Pattern[str], ...]] = (
     re.compile(r"\bsk-[A-Za-z0-9_-]{16,}"),
     # JSON Web Tokens.
     re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]*"),
-    # Authorization header schemes.
-    re.compile(r"(?i)\b(?:bearer|basic|token)\s+[A-Za-z0-9._~+/=-]{8,}"),
+    # Authorization header schemes (Basic credentials have no minimum length, e.g. "Basic dTpw").
+    re.compile(r"(?i)\bbasic\s+[A-Za-z0-9._~+/=-]{2,}"),
+    re.compile(r"(?i)\b(?:bearer|token)\s+[A-Za-z0-9._~+/=-]{8,}"),
     # Credentials embedded in URL userinfo (scheme://user:password@host).
     re.compile(r"(?<=://)[^/\s:@]+:[^/\s@]+(?=@)"),
     # key=value / key: value assignments of credential-like keys.

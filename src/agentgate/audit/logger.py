@@ -12,7 +12,12 @@ from pathlib import Path
 from types import TracebackType
 from typing import Final, Self
 
-from agentgate.audit.exceptions import AuditChainError, AuditLockError, AuditWriteError
+from agentgate.audit.exceptions import (
+    AuditChainError,
+    AuditLockError,
+    AuditSerializationError,
+    AuditWriteError,
+)
 from agentgate.audit.records import (
     GENESIS_HASH,
     AuditRecord,
@@ -43,6 +48,10 @@ if sys.platform == "win32":  # pragma: no cover - platform specific
         os.lseek(fd, 0, os.SEEK_SET)
         msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
 
+    def _fsync_dir(directory: Path) -> None:
+        # Windows does not support os.open/os.fsync on directory handles.
+        del directory
+
 else:  # pragma: no cover - platform specific
     import fcntl
 
@@ -51,6 +60,29 @@ else:  # pragma: no cover - platform specific
 
     def _unlock_file(fd: int) -> None:
         fcntl.flock(fd, fcntl.LOCK_UN)
+
+    def _fsync_dir(directory: Path) -> None:
+        dir_fd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+
+
+def _ensure_parent_dirs(parent: Path) -> None:
+    """Create missing parent directories and fsync each newly created entry."""
+    resolved = parent if parent.is_absolute() else (Path.cwd() / parent)
+    missing: list[Path] = []
+    cursor = resolved
+    while not cursor.exists():
+        missing.append(cursor)
+        if cursor.parent == cursor:  # pragma: no cover - filesystem root always exists
+            break
+        cursor = cursor.parent
+    resolved.mkdir(parents=True, exist_ok=True)
+    if missing:
+        for directory in [*missing, cursor]:
+            _fsync_dir(directory)
 
 
 def _utc_now() -> datetime:
@@ -136,8 +168,10 @@ class JsonlAuditLogger:
         preview_max_chars: int = MAX_PREVIEW_CHARS,
         verify_on_open: bool = True,
     ) -> None:
-        if preview_max_chars < MIN_PREVIEW_CHARS:
-            raise ValueError(f"preview_max_chars must be >= {MIN_PREVIEW_CHARS}")
+        if not MIN_PREVIEW_CHARS <= preview_max_chars <= MAX_RECORD_BYTES:
+            raise ValueError(
+                f"preview_max_chars must be between {MIN_PREVIEW_CHARS} and {MAX_RECORD_BYTES}"
+            )
         self._path = Path(path)
         self._clock = clock or _utc_now
         self._redactor = redactor
@@ -146,7 +180,7 @@ class JsonlAuditLogger:
         self._failed = False
         self._fd: int | None = None
         try:
-            self._path.parent.mkdir(parents=True, exist_ok=True)
+            _ensure_parent_dirs(self._path.parent)
         except OSError as exc:
             raise AuditWriteError(
                 f"cannot create audit log directory {self._path.parent}: {_os_reason(exc)}"
@@ -155,11 +189,17 @@ class JsonlAuditLogger:
             self._path.with_name(self._path.name + ".lock")
         )
         try:
+            created_new_file = not self._path.exists()
             self._head = self._load_head(verify_on_open)
             self._fd = os.open(
                 self._path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | _O_BINARY, 0o600
             )
+            if created_new_file:
+                _fsync_dir(self._path.parent)
         except OSError as exc:
+            if self._fd is not None:
+                fd, self._fd = self._fd, None
+                os.close(fd)
             self._release_lock()
             raise AuditWriteError(f"cannot open audit log {self._path}: {_os_reason(exc)}") from exc
         except BaseException:
@@ -206,6 +246,10 @@ class JsonlAuditLogger:
 
     def _persist(self, fd: int, record: AuditRecord) -> None:
         line = canonical_record_line(record)
+        if len(line) - 1 > MAX_RECORD_BYTES:
+            raise AuditSerializationError(
+                f"serialized audit record exceeds maximum size ({MAX_RECORD_BYTES} bytes)"
+            )
         try:
             start_size = os.fstat(fd).st_size
         except OSError as exc:
