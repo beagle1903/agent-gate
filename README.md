@@ -241,6 +241,59 @@ safe_err = sanitize_error_message(RuntimeError("Failed connecting to https://adm
 
 ---
 
+## Human-in-the-Loop CLI Approval Gate (`agentgate.approval`)
+
+Tool calls evaluated as `require_approval` pause at `CLIApprovalProvider` for explicit operator sign-off before any upstream execution occurs.
+
+### Policy Example
+
+```yaml
+rules:
+  - id: approve-destructive-k8s
+    tools: ["k8s_delete_*", "k8s_apply_*"]
+    conditions:
+      arg_matches:
+        namespace: "^(prod|production)$"
+    action: require_approval
+    reason: "Production Kubernetes mutations require human approval."
+```
+
+### Security Controls
+
+- **Fail-Closed Always:** Only explicit ASCII `y` or `yes` returns `ApprovalOutcome.APPROVED`. Empty input, `n`/`no`, malformed or non-ASCII responses, oversized lines (with remainder draining to prevent line-splitting smuggling), EOF, closed streams, non-`require_approval` decisions, cancellation, and internal errors all deny; expired deadlines return `ApprovalOutcome.TIMEOUT`.
+- **MCP `stdio` Stream Safety:** Prompts write exclusively to `stderr`, a controlling TTY (`CLIApprovalConfig(use_tty=True)`), or an explicitly injected non-`stdout` stream—rejecting `sys.stdout` and file descriptor `1` so MCP JSON-RPC framing is never corrupted.
+- **Terminal Hygiene & Secret Redaction:** Pending summaries (`tool_name`, `session_id`, `agent_id`, `matched_rule_id`, `reason`, and JSON arguments) are scrubbed via `DefaultOutputSanitizer`, stripped of ANSI/control/bidirectional escape sequences, and serialized ASCII-safe (`ensure_ascii=True`) so neither raw credentials nor terminal-spoofing payloads reach the operator.
+- **Serialized Prompts & Audit Metadata:** Concurrent approval prompts are serialized per event loop to prevent prompt interleaving, and `request_approval_result()` returns an `ApprovalResult` with operator attribution (`operator_id`, `AGENTGATE_OPERATOR`, or OS user) ready for `JsonlAuditLogger`.
+
+```python
+import asyncio
+from agentgate.approval import ApprovalOutcome, CLIApprovalConfig, CLIApprovalProvider
+from agentgate.types import Action, Decision, ToolRequest
+
+async def main() -> None:
+    provider = CLIApprovalProvider(
+        operator_id="oncall-sre",
+        config=CLIApprovalConfig(default_timeout_seconds=30.0, use_tty=True),
+    )
+    request = ToolRequest(
+        tool_name="k8s_delete_pod",
+        arguments={"namespace": "prod", "pod": "payments-api-1"},
+        session_id="sess-001",
+        agent_id="agent-001",
+    )
+    decision = Decision(
+        action=Action.REQUIRE_APPROVAL,
+        rule_id="approve-destructive-k8s",
+        reason="Production Kubernetes mutations require human approval.",
+    )
+    result = await provider.request_approval_result(request, decision, timeout_seconds=30.0)
+    assert result.outcome in {ApprovalOutcome.APPROVED, ApprovalOutcome.DENIED, ApprovalOutcome.TIMEOUT}
+
+asyncio.run(main())
+```
+
+---
+
 ## Repository Structure
 
 ```text
