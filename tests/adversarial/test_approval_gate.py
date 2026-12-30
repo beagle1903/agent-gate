@@ -3,8 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import io
+import os
 import sys
+import threading
+import time
 from typing import Any
 
 import pytest
@@ -248,6 +252,176 @@ async def test_oversized_line_cannot_smuggle_approval_into_next_prompt() -> None
 
     assert first.outcome is ApprovalOutcome.DENIED
     assert second.outcome is ApprovalOutcome.DENIED
+
+
+async def test_drain_cap_exhaustion_retires_stream_against_trailing_yes_smuggling() -> None:
+    # Exceeds the 64 KiB drain cap before reaching "yes\n" so the remainder stays
+    # unread; the provider must retire the stream rather than letting "yes\n"
+    # approve the next request.
+    smuggled_stream = io.StringIO(("X" * 65_793) + "yes\nno\n")
+    out_stream = io.StringIO()
+    provider = CLIApprovalProvider(
+        input_stream=smuggled_stream,
+        output_stream=out_stream,
+        operator_id="alice",
+    )
+
+    first = await provider.request_approval_result(_req(), _dec(), timeout_seconds=5.0)
+    after_first_output = out_stream.getvalue()
+    second = await provider.request_approval_result(_req(), _dec(), timeout_seconds=5.0)
+
+    assert first.outcome is ApprovalOutcome.DENIED
+    assert second.outcome is ApprovalOutcome.DENIED
+    assert second.approver is None
+    assert "retired" in second.reason.lower()
+    # Second request must fail closed without printing a new prompt.
+    assert out_stream.getvalue() == after_first_output
+
+
+async def test_stream_reader_limit_overflow_retires_stream() -> None:
+    reader = asyncio.StreamReader(limit=64)
+    reader.feed_data(b"X" * 200 + b"yes\n")
+    reader.feed_eof()
+    out_stream = io.StringIO()
+    provider = CLIApprovalProvider(
+        input_stream=reader,
+        output_stream=out_stream,
+        operator_id="alice",
+    )
+
+    first = await provider.request_approval_result(_req(), _dec(), timeout_seconds=5.0)
+    after_first_output = out_stream.getvalue()
+    second = await provider.request_approval_result(_req(), _dec(), timeout_seconds=5.0)
+
+    assert first.outcome is ApprovalOutcome.DENIED
+    assert second.outcome is ApprovalOutcome.DENIED
+    assert second.approver is None
+    assert out_stream.getvalue() == after_first_output
+
+
+# ---------------------------------------------------------------------------
+# Timed-out sync readers & TTY non-blocking cleanup
+# ---------------------------------------------------------------------------
+
+
+async def test_timed_out_pipe_reader_fails_closed_on_subsequent_request() -> None:
+    read_fd, write_fd = os.pipe()
+    pipe_in = os.fdopen(read_fd, "r", encoding="utf-8")
+    pipe_out = os.fdopen(write_fd, "w", encoding="utf-8")
+    out_stream = io.StringIO()
+    provider = CLIApprovalProvider(
+        input_stream=pipe_in,
+        output_stream=out_stream,
+        operator_id="alice",
+    )
+
+    try:
+        first = await provider.request_approval_result(_req(), _dec(), timeout_seconds=0.05)
+        assert first.outcome is ApprovalOutcome.TIMEOUT
+        prompt_after_first = out_stream.getvalue()
+
+        # While the abandoned reader thread is still blocked on the pipe, a
+        # second request must fail closed immediately without opening another prompt.
+        second = await provider.request_approval_result(_req(), _dec(), timeout_seconds=1.0)
+        assert second.outcome is ApprovalOutcome.DENIED
+        assert second.approver is None
+        assert "pending" in second.reason.lower()
+        assert out_stream.getvalue() == prompt_after_first
+    finally:
+        # Unblock the daemon reader thread before closing both ends.
+        with contextlib.suppress(OSError):
+            pipe_out.write("\n")
+            pipe_out.flush()
+        with contextlib.suppress(OSError):
+            pipe_out.close()
+
+
+async def test_use_tty_timeout_does_not_block_event_loop_on_locked_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Reproduce BufferedReader close() deadlock when a reader thread holds the stream lock."""
+
+    class _LockHoldingTtyInput(io.BytesIO):
+        def __init__(self) -> None:
+            super().__init__()
+            self._io_lock = threading.Lock()
+            self.release = threading.Event()
+            self.closed_by_worker = threading.Event()
+
+        def readline(self, size: int | None = -1) -> bytes:
+            del size
+            with self._io_lock:
+                self.release.wait(timeout=5.0)
+                return b""
+
+        def close(self) -> None:
+            with self._io_lock:
+                super().close()
+                self.closed_by_worker.set()
+
+    tty_in = _LockHoldingTtyInput()
+    tty_out = io.StringIO()
+    monkeypatch.setattr("agentgate.approval.cli._open_tty_streams", lambda: (tty_in, tty_out))
+    provider = CLIApprovalProvider(
+        operator_id="tty-op",
+        config=CLIApprovalConfig(use_tty=True),
+    )
+
+    started = time.monotonic()
+    try:
+        result = await provider.request_approval_result(_req(), _dec(), timeout_seconds=0.05)
+        elapsed = time.monotonic() - started
+        assert result.outcome is ApprovalOutcome.TIMEOUT
+        assert result.approver is None
+        assert tty_out.closed
+        # Must return promptly rather than waiting for the 5s reader lock.
+        assert elapsed < 1.0
+    finally:
+        tty_in.release.set()
+        assert tty_in.closed_by_worker.wait(timeout=2.0)
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="POSIX pseudo-terminal test")
+async def test_use_tty_real_pty_timeout_and_followup_approve(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    if sys.platform == "win32":  # pragma: no cover - Windows guard for mypy
+        pytest.skip("POSIX pseudo-terminal test")
+
+    import pty
+
+    master_fd, slave_fd = pty.openpty()
+    slave_name = os.ttyname(slave_fd)
+
+    def _open_pty_pair() -> tuple[io.IOBase, io.TextIOBase]:
+        in_handle = open(slave_name, "rb", buffering=0)
+        out_handle = open(slave_name, "w", encoding="utf-8", errors="replace")
+        return in_handle, out_handle
+
+    monkeypatch.setattr("agentgate.approval.cli._open_tty_streams", _open_pty_pair)
+    provider = CLIApprovalProvider(
+        operator_id="pty-op",
+        config=CLIApprovalConfig(use_tty=True),
+    )
+
+    try:
+        started = time.monotonic()
+        timed_out = await provider.request_approval_result(_req(), _dec(), timeout_seconds=0.05)
+        assert timed_out.outcome is ApprovalOutcome.TIMEOUT
+        assert (time.monotonic() - started) < 1.0
+
+        async def _send_yes() -> None:
+            await asyncio.sleep(0.05)
+            os.write(master_fd, b"yes\n")
+
+        writer_task = asyncio.create_task(_send_yes())
+        approved = await provider.request_approval_result(_req(), _dec(), timeout_seconds=2.0)
+        await writer_task
+        assert approved.outcome is ApprovalOutcome.APPROVED
+        assert approved.approver == "pty-op"
+    finally:
+        os.close(slave_fd)
+        os.close(master_fd)
 
 
 # ---------------------------------------------------------------------------

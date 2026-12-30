@@ -28,10 +28,12 @@ import json
 import math
 import os
 import re
+import select
 import sys
 import threading
 import weakref
 from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Final, Protocol, runtime_checkable
 
@@ -319,10 +321,23 @@ def parse_approval_response(
     return ApprovalOutcome.DENIED, "Approval denied (unrecognized response)."
 
 
-def _open_tty_streams() -> tuple[io.TextIOBase, io.TextIOBase]:  # pragma: no cover - OS TTY device
-    """Open the controlling terminal for input and output without touching stdout."""
+@dataclass(frozen=True, slots=True)
+class _SyncReadResult:
+    """Result of a bounded synchronous line read."""
+
+    data: Any
+    tainted: bool = False
+
+
+def _open_tty_streams() -> tuple[io.IOBase, io.TextIOBase]:  # pragma: no cover - OS TTY device
+    """Open the controlling terminal for input and output without touching stdout.
+
+    On POSIX, input is opened unbuffered (``rb``, ``buffering=0``) so reads are
+    interruptible via ``select`` and never hold a ``BufferedReader`` lock across
+    timeout or cancellation.
+    """
     if sys.platform == "win32":
-        in_handle = open("CONIN$", encoding="utf-8", errors="strict")
+        in_handle: io.IOBase = open("CONIN$", encoding="utf-8", errors="strict")
         try:
             out_handle = open("CONOUT$", "w", encoding="utf-8", errors="replace")
         except BaseException:
@@ -330,7 +345,7 @@ def _open_tty_streams() -> tuple[io.TextIOBase, io.TextIOBase]:  # pragma: no co
             raise
         return in_handle, out_handle
 
-    in_handle = open("/dev/tty", encoding="utf-8", errors="strict")
+    in_handle = open("/dev/tty", "rb", buffering=0)
     try:
         out_handle = open("/dev/tty", "w", encoding="utf-8", errors="replace")
     except BaseException:
@@ -345,13 +360,62 @@ def _has_newline(chunk: str | bytes) -> bool:
     return "\n" in chunk
 
 
-def _read_sync_bounded_line(readline_fn: Callable[..., Any], max_bytes: int) -> Any:
-    """Read one line with a size cap and drain any remainder to prevent line smuggling."""
+def _is_interruptible_posix_raw_stream(stream: object) -> int | None:
+    """Return the raw fd if ``stream`` is a POSIX unbuffered stream safe for ``select``."""
+    if sys.platform == "win32" or not isinstance(stream, io.RawIOBase):
+        return None
+    fd = _safe_fileno(stream)
+    return fd if fd is not None and fd >= 0 else None
+
+
+def _read_posix_fd_interruptible(  # pragma: no cover - POSIX select path
+    fd: int,
+    max_bytes: int,
+    stop_event: threading.Event,
+    wake_r: int,
+) -> _SyncReadResult:
+    """Read one bounded line from a POSIX raw fd, waking immediately on cancel/timeout."""
+    limit = max_bytes + 1
+    buf = bytearray()
+    total_read = 0
+    saw_line_end = False
+
+    while True:
+        if stop_event.is_set():
+            return _SyncReadResult(b"", tainted=False)
+        readable, _, _ = select.select([fd, wake_r], [], [])
+        if stop_event.is_set() or wake_r in readable:
+            return _SyncReadResult(b"", tainted=False)
+        if fd not in readable:
+            continue
+        byte = os.read(fd, 1)
+        if not byte:
+            saw_line_end = True
+            break
+        total_read += 1
+        if len(buf) < limit:
+            buf.extend(byte)
+        if byte == b"\n":
+            saw_line_end = True
+            break
+        if len(buf) >= limit and total_read >= _MAX_DRAIN_BYTES:
+            break
+
+    tainted = len(buf) >= limit and not saw_line_end
+    return _SyncReadResult(bytes(buf), tainted=tainted)
+
+
+def _read_sync_bounded_line(readline_fn: Callable[..., Any], max_bytes: int) -> _SyncReadResult:
+    """Read one line with a size cap and drain any remainder to prevent line smuggling.
+
+    Marks the result ``tainted=True`` if draining reaches ``_MAX_DRAIN_BYTES``
+    without encountering a newline or EOF so the caller can retire the stream.
+    """
     limit = max_bytes + 1
     try:
         chunk = readline_fn(limit)
     except TypeError:
-        return readline_fn()
+        return _SyncReadResult(readline_fn(), tainted=False)
 
     if (
         not isinstance(chunk, str | bytes)
@@ -359,7 +423,7 @@ def _read_sync_bounded_line(readline_fn: Callable[..., Any], max_bytes: int) -> 
         or len(chunk) < limit
         or _has_newline(chunk)
     ):
-        return chunk
+        return _SyncReadResult(chunk, tainted=False)
 
     # If the caller's line exceeded ``max_bytes``, drain the remainder of the
     # same line (up to a hard cap) so a trailing "yes\\n" cannot spill into a
@@ -368,58 +432,141 @@ def _read_sync_bounded_line(readline_fn: Callable[..., Any], max_bytes: int) -> 
     while drained < _MAX_DRAIN_BYTES:
         extra = readline_fn(1024)
         if not isinstance(extra, str | bytes) or len(extra) == 0:
-            break
+            return _SyncReadResult(chunk, tainted=False)
         drained += len(extra)
         if _has_newline(extra):
-            break
-    return chunk
+            return _SyncReadResult(chunk, tainted=False)
+
+    return _SyncReadResult(chunk, tainted=True)
 
 
 async def _read_line_async(
     stream: ApprovalInputStream,
     *,
     max_bytes: int,
+    owned_in_handle: io.IOBase | None = None,
+    on_pending: Callable[[threading.Event], None] | None = None,
+    on_tainted: Callable[[], None] | None = None,
 ) -> str | bytes:
     """Read a single bounded line from either an async or sync input stream.
 
     Synchronous blocking readers run on a daemon thread so a timed-out read
-    never blocks event-loop shutdown.
+    never blocks event-loop shutdown. When ``owned_in_handle`` is provided,
+    closing it is owned by the reader lifecycle so the event loop never blocks
+    waiting on a buffered reader's internal lock.
     """
     readline_fn = getattr(stream, "readline", None)
     if not callable(readline_fn):
+        if owned_in_handle is not None:
+            with contextlib.suppress(Exception):
+                owned_in_handle.close()
         raise TypeError("input stream does not provide a callable readline() method")
 
     if isinstance(stream, asyncio.StreamReader):
-        return await stream.readline()
+        try:
+            return await stream.readline()
+        except ValueError:
+            if on_tainted is not None:
+                on_tainted()
+            raise
 
     if inspect.iscoroutinefunction(readline_fn):
-        result = await readline_fn()
-        if not isinstance(result, str | bytes):
-            raise TypeError("async readline() must return str or bytes")
-        return result
+        try:
+            result = await readline_fn()
+            if not isinstance(result, str | bytes):
+                raise TypeError("async readline() must return str or bytes")
+            return result
+        finally:
+            if owned_in_handle is not None:
+                with contextlib.suppress(Exception):
+                    owned_in_handle.close()
 
     # Some custom async readers define a regular function returning an awaitable.
     # For synchronous readers, run in a daemon thread so timeouts never stall exit.
     loop = asyncio.get_running_loop()
-    future: asyncio.Future[str | bytes] = loop.create_future()
+    future: asyncio.Future[Any] = loop.create_future()
+    done_event = threading.Event()
+    stop_event = threading.Event()
+
+    raw_fd = _is_interruptible_posix_raw_stream(stream)
+    wake_r: int | None = None
+    wake_w: int | None = None
+    wake_lock: threading.Lock | None = None
+    wake_closed = False
+    if raw_fd is not None:  # pragma: no cover - POSIX select path
+        wake_r, wake_w = os.pipe()
+        wake_lock = threading.Lock()
+
+    if on_pending is not None:
+        on_pending(done_event)
+
+    def _signal_stop() -> None:
+        stop_event.set()
+        if wake_lock is not None and wake_w is not None:  # pragma: no cover - POSIX select path
+            with wake_lock:
+                if not wake_closed:
+                    with contextlib.suppress(OSError):
+                        os.write(wake_w, b"\x00")
 
     def _worker() -> None:
+        nonlocal wake_closed
+        sync_result: _SyncReadResult | None = None
+        error: BaseException | None = None
         try:
-            line = _read_sync_bounded_line(readline_fn, max_bytes)
+            if raw_fd is not None and wake_r is not None:  # pragma: no cover - POSIX select path
+                sync_result = _read_posix_fd_interruptible(raw_fd, max_bytes, stop_event, wake_r)
+            else:
+                sync_result = _read_sync_bounded_line(readline_fn, max_bytes)
+            if sync_result.tainted and on_tainted is not None:
+                on_tainted()
         except BaseException as exc:
+            error = exc
+        finally:
+            if wake_lock is not None:  # pragma: no cover - POSIX select path
+                with wake_lock:
+                    wake_closed = True
+                    for fd_to_close in (wake_r, wake_w):
+                        if fd_to_close is not None:
+                            with contextlib.suppress(OSError):
+                                os.close(fd_to_close)
+            if owned_in_handle is not None:
+                with contextlib.suppress(Exception):
+                    owned_in_handle.close()
+            done_event.set()
+
+        if error is not None:
             if not future.done():
-                loop.call_soon_threadsafe(_set_future_exception, future, exc)
+                loop.call_soon_threadsafe(_set_future_exception, future, error)
             return
-        if not future.done():
-            loop.call_soon_threadsafe(_set_future_result, future, line)
+        if sync_result is not None and not future.done():
+            loop.call_soon_threadsafe(_set_future_result, future, sync_result.data)
 
     thread = threading.Thread(
         target=_worker,
         name="agentgate-approval-reader",
         daemon=True,
     )
-    thread.start()
-    raw = await future
+    try:
+        thread.start()
+    except BaseException:
+        if wake_lock is not None:  # pragma: no cover - POSIX select path
+            with wake_lock:
+                wake_closed = True
+                for fd_to_close in (wake_r, wake_w):
+                    if fd_to_close is not None:
+                        with contextlib.suppress(OSError):
+                            os.close(fd_to_close)
+        if owned_in_handle is not None:
+            with contextlib.suppress(Exception):
+                owned_in_handle.close()
+        done_event.set()
+        raise
+    try:
+        raw = await future
+    except BaseException:
+        _signal_stop()
+        raise
+
     if inspect.isawaitable(raw):
         awaited = await raw
         if not isinstance(awaited, str | bytes):
@@ -474,6 +621,9 @@ class CLIApprovalProvider:
         self._locks: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, asyncio.Lock] = (
             weakref.WeakKeyDictionary()
         )
+        self._stream_state_lock = threading.Lock()
+        self._retired_streams: list[Any] = []
+        self._pending_streams: list[tuple[Any, threading.Event]] = []
 
     @property
     def config(self) -> CLIApprovalConfig:
@@ -514,11 +664,40 @@ class CLIApprovalProvider:
         self._last_result = result
         return result
 
+    def _retire_stream(self, stream: Any) -> None:
+        with self._stream_state_lock:
+            if not any(existing is stream for existing in self._retired_streams):
+                self._retired_streams.append(stream)
+
+    def _is_stream_retired(self, stream: Any) -> bool:
+        with self._stream_state_lock:
+            return any(existing is stream for existing in self._retired_streams)
+
+    def _register_pending_stream(self, stream: Any, done_event: threading.Event) -> None:
+        with self._stream_state_lock:
+            self._pending_streams = [
+                (existing, ev) for existing, ev in self._pending_streams if not ev.is_set()
+            ]
+            self._pending_streams.append((stream, done_event))
+
+    def _has_pending_read(self, stream: Any) -> bool:
+        with self._stream_state_lock:
+            self._pending_streams = [
+                (existing, ev) for existing, ev in self._pending_streams if not ev.is_set()
+            ]
+            return any(existing is stream for existing, _ in self._pending_streams)
+
     def _resolve_streams(
         self,
-    ) -> tuple[ApprovalInputStream, ApprovalOutputStream, list[io.TextIOBase]]:
+    ) -> tuple[
+        ApprovalInputStream,
+        ApprovalOutputStream,
+        io.IOBase | None,
+        io.TextIOBase | None,
+    ]:
         """Resolve operator input/output streams without ever returning stdout."""
-        owned: list[io.TextIOBase] = []
+        owned_in: io.IOBase | None = None
+        owned_out: io.TextIOBase | None = None
         in_stream = self._input_stream
         out_stream = self._output_stream
 
@@ -526,12 +705,12 @@ class CLIApprovalProvider:
             tty_in, tty_out = _open_tty_streams()
             if in_stream is None:
                 in_stream = tty_in
-                owned.append(tty_in)
+                owned_in = tty_in
             else:
                 tty_in.close()
             if out_stream is None:
                 out_stream = tty_out
-                owned.append(tty_out)
+                owned_out = tty_out
             else:
                 tty_out.close()
         else:
@@ -541,15 +720,19 @@ class CLIApprovalProvider:
                 out_stream = sys.stderr
 
         if out_stream is None or _is_stdout_stream(out_stream):
-            for handle in owned:
-                handle.close()
+            if owned_in is not None:
+                owned_in.close()
+            if owned_out is not None:
+                owned_out.close()
             raise RuntimeError("refusing to write approval prompt to stdout")
         if in_stream is None:
-            for handle in owned:
-                handle.close()
+            if owned_in is not None:
+                owned_in.close()
+            if owned_out is not None:
+                owned_out.close()
             raise RuntimeError("approval input stream is unavailable")
 
-        return in_stream, out_stream, owned
+        return in_stream, out_stream, owned_in, owned_out
 
     @staticmethod
     def _safe_write(stream: ApprovalOutputStream, text: str) -> None:
@@ -620,7 +803,9 @@ class CLIApprovalProvider:
             )
 
         out_stream: ApprovalOutputStream | None = None
-        owned_handles: list[io.TextIOBase] = []
+        owned_in: io.IOBase | None = None
+        owned_out: io.TextIOBase | None = None
+        in_handed_off = False
         try:
             async with asyncio.timeout(float(effective_timeout)):
                 async with self._get_lock():
@@ -631,11 +816,30 @@ class CLIApprovalProvider:
                         config=self._config,
                         sanitizer=self._sanitizer,
                     )
-                    in_stream, out_stream, owned_handles = self._resolve_streams()
+                    in_stream, out_stream, owned_in, owned_out = self._resolve_streams()
+                    if self._is_stream_retired(in_stream):
+                        return self._record_result(
+                            ApprovalOutcome.DENIED,
+                            approver=None,
+                            reason="Approval denied (input stream retired after malformed input).",
+                        )
+                    if self._has_pending_read(in_stream):
+                        return self._record_result(
+                            ApprovalOutcome.DENIED,
+                            approver=None,
+                            reason=(
+                                "Approval denied (input stream has a pending read"
+                                " from an earlier request)."
+                            ),
+                        )
                     self._safe_write(out_stream, prompt)
+                    in_handed_off = True
                     raw_response = await _read_line_async(
                         in_stream,
                         max_bytes=self._config.max_response_bytes,
+                        owned_in_handle=owned_in,
+                        on_pending=lambda ev: self._register_pending_stream(in_stream, ev),
+                        on_tainted=lambda: self._retire_stream(in_stream),
                     )
         except TimeoutError:
             self._best_effort_notice(
@@ -672,9 +876,12 @@ class CLIApprovalProvider:
                 reason="Approval denied (prompt I/O or internal error).",
             )
         finally:
-            for handle in owned_handles:
+            if not in_handed_off and owned_in is not None:
                 with contextlib.suppress(Exception):
-                    handle.close()
+                    owned_in.close()
+            if owned_out is not None:
+                with contextlib.suppress(Exception):
+                    owned_out.close()
 
         is_eof = len(raw_response) == 0
         outcome, reason = parse_approval_response(
