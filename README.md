@@ -217,6 +217,30 @@ report.raise_if_invalid()
 
 ---
 
+## Output Sanitizer & Secret Redaction (`agentgate.sanitizer`)
+
+Untrusted upstream tool outputs and exception messages are scrubbed by `DefaultOutputSanitizer` before being returned to an AI agent.
+
+### Security Controls
+
+- **Deterministic Credential Redaction (`[REDACTED:<type>]`):** Detects and replaces PEM private key blocks (including truncated/unclosed blocks), AWS access & secret keys, GitHub tokens (`gh*`, `github_pat_*`), Slack tokens, Google API keys, Stripe/OpenAI keys, JWTs, `Authorization` Bearer/Basic headers, URL embedded credentials, and generic `password`/`token`/`api_key`/`secret` assignments.
+- **High-Entropy Token Detection (`[REDACTED:high_entropy]`):** Flags random high-entropy base64 and hex secrets via Shannon entropy while exempting UUIDs, normal prose, camelCase/PascalCase identifiers, slugs, and benign URL/filesystem paths (while still redacting secret segments embedded inside URL paths).
+- **Structured JSON & Plain Text Support:** Sanitizes plain text, multiline logs, JSON-encoded strings (decoding JSON `\uXXXX` escapes before scanning), and structured Python JSON payloads (`sanitize_json`), redacting sensitive fields (`password`, `credentials`, `api_key`, etc.) while avoiding false positives on benign keys like `author` or `max_tokens`.
+- **UTF-8 Safe Byte Bounds:** Enforces strict UTF-8 byte ceilings (`max_output_bytes`, `max_error_bytes`) without splitting multi-byte characters or leaking secret fragments across scan/truncation boundaries, appending an explicit truncation notice.
+- **Error Scrubbing & Fail-Closed Fallback:** `sanitize_error` / `sanitize_error_message` strips ANSI escapes, control characters, and leaked credentials from exceptions; if sanitization itself fails unexpectedly, it fails closed with a safe generic message instead of returning raw upstream output.
+
+```python
+from agentgate.sanitizer import DefaultOutputSanitizer, sanitize_error_message
+
+sanitizer = DefaultOutputSanitizer(max_output_bytes=65_536)
+
+safe_text = sanitizer.sanitize("Authorization: Bearer tok_example_value_12345")
+safe_json = sanitizer.sanitize_json({"author": "alice", "api_key": "sensitive-value"})
+safe_err = sanitize_error_message(RuntimeError("Failed connecting to https://admin:pw@db.internal"))
+```
+
+---
+
 ## Repository Structure
 
 ```text
