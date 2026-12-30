@@ -32,6 +32,28 @@ _ANSI_ESCAPE_RE: Final = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _CONTROL_CHAR_RE: Final = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
 _WHITESPACE_COLLAPSE_RE: Final = re.compile(r"[\r\n\t]+")
 _PARTIAL_REDACTION_TAG_RE: Final = re.compile(r"\[REDACTED(?::[a-z0-9_]*)?\Z")
+_JSON_ARRAY_VALUE_RE: Final = re.compile(
+    r"^(?:true|false|null|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?)[ \t\r\n]*(?:,|\]|$)"
+)
+
+
+def _looks_like_json_container(text: str) -> bool:
+    """Return ``True`` if ``text`` begins with a JSON object or array prefix."""
+    stripped = text.lstrip()
+    if not stripped:
+        return False
+    first = stripped[0]
+    if first == "{":
+        after = stripped[1:].lstrip()
+        return bool(after) and after[0] in ('"', "}")
+    if first == "[":
+        after = stripped[1:].lstrip()
+        if not after:
+            return False
+        if after[0] in ("{", "[", '"', "]"):
+            return True
+        return _JSON_ARRAY_VALUE_RE.match(after[:64]) is not None
+    return False
 
 
 class SanitizerConfig(BaseModel):
@@ -295,15 +317,10 @@ class DefaultOutputSanitizer:
 
         return {"truncated": True, "notice": notice, "preview": ""}
 
-    def _try_parse_json_container(self, payload: str) -> dict[str, Any] | list[Any] | None:
-        """Parse ``payload`` as a JSON object/array if it fits within the scan window."""
-        stripped = payload.strip()
-        if not stripped or stripped[0] not in "{[":
-            return None
-        if len(payload.encode("utf-8")) > self._config.effective_scan_bytes:
-            return None
+    def _parse_json_container(self, payload: str) -> dict[str, Any] | list[Any] | None:
+        """Parse ``payload`` as a JSON object/array, returning ``None`` if invalid."""
         try:
-            parsed: dict[str, Any] | list[Any] = json.loads(stripped)
+            parsed: dict[str, Any] | list[Any] = json.loads(payload.strip())
         except (ValueError, RecursionError):
             return None
         return parsed
@@ -311,23 +328,28 @@ class DefaultOutputSanitizer:
     def sanitize(self, payload: str) -> str:
         """Redact secrets and enforce maximum byte bounds on a text or JSON string.
 
-        Fails closed: if ``payload`` is not a string or sanitization fails
-        unexpectedly, returns ``SAFE_FALLBACK_MESSAGE`` instead of raw output.
+        Fails closed: if ``payload`` is not a string, is an oversized JSON
+        container that cannot be safely decoded within ``effective_scan_bytes``,
+        or sanitization fails unexpectedly, returns ``SAFE_FALLBACK_MESSAGE``
+        instead of raw output.
         """
         try:
             if not isinstance(payload, str):
                 return SAFE_FALLBACK_MESSAGE
 
-            parsed_json = self._try_parse_json_container(payload)
-            if parsed_json is not None:
-                sanitized_obj = self._sanitize_structured_value(parsed_json, depth=0)
-                serialized = json.dumps(sanitized_obj, ensure_ascii=False)
-                bounded, _ = _truncate_utf8_bytes(
-                    serialized,
-                    self._config.max_output_bytes,
-                    self._config.truncation_notice,
-                )
-                return bounded
+            if _looks_like_json_container(payload):
+                if len(payload.encode("utf-8")) > self._config.effective_scan_bytes:
+                    return SAFE_FALLBACK_MESSAGE
+                parsed_json = self._parse_json_container(payload)
+                if parsed_json is not None:
+                    sanitized_obj = self._sanitize_structured_value(parsed_json, depth=0)
+                    serialized = json.dumps(sanitized_obj, ensure_ascii=False)
+                    bounded, _ = _truncate_utf8_bytes(
+                        serialized,
+                        self._config.max_output_bytes,
+                        self._config.truncation_notice,
+                    )
+                    return bounded
 
             return self._sanitize_text_internal(payload, max_bytes=self._config.max_output_bytes)
         except Exception:

@@ -87,8 +87,8 @@ def test_json_unicode_escaped_secret_is_decoded_and_redacted() -> None:
     assert "[REDACTED:aws_access_key]" in result
 
 
-def test_oversized_json_string_still_redacts_without_parsing_huge_payload() -> None:
-    """An oversized JSON payload exceeding max_scan_bytes still redacts secrets and bounds size."""
+def test_oversized_json_string_fails_closed_without_exposing_undecoded_prefix() -> None:
+    """Oversized JSON exceeding max_scan_bytes must fail closed rather than expose raw escapes."""
     gh = _gh_token()
     sanitizer = DefaultOutputSanitizer(
         max_output_bytes=256,
@@ -99,8 +99,41 @@ def test_oversized_json_string_still_redacts_without_parsing_huge_payload() -> N
     result = sanitizer.sanitize(huge_json)
 
     assert gh not in result
+    assert result == SAFE_FALLBACK_MESSAGE
     assert len(result.encode("utf-8")) <= 256
-    assert result.endswith("\n[TRUNCATED]")
+
+    # Unicode-escaped sensitive key in oversized JSON must never leak its value.
+    escaped_key_json = '{"\\u0070assword":"hunter2","pad":"' + ("z" * 2000) + '"}'
+    escaped_result = sanitizer.sanitize(escaped_key_json)
+    assert "hunter2" not in escaped_result
+    assert "\\u0070assword" not in escaped_result
+    assert escaped_result == SAFE_FALLBACK_MESSAGE
+
+
+def test_escaped_quotes_in_embedded_json_and_dict_repr_do_not_leak_suffix() -> None:
+    """Escaped quotes inside quoted assignment values must not truncate redaction early."""
+    sanitizer = DefaultOutputSanitizer()
+    suffix = "_".join(["sensitive", "suffix", "999"])
+
+    embedded_json = f'log: {{"password": "prefix\\"{suffix}", "safe": "visible"}}'
+    out_json = sanitizer.sanitize(embedded_json)
+    assert suffix not in out_json
+    assert "prefix" not in out_json
+    assert '"safe": "visible"' in out_json
+    assert "[REDACTED:generic_secret]" in out_json
+
+    embedded_dict = f"err: {{'api_key': 'prefix\\'{suffix}', 'ok': True}}"
+    out_dict = sanitizer.sanitize(embedded_dict)
+    assert suffix not in out_dict
+    assert "prefix" not in out_dict
+    assert "'ok': True" in out_dict
+    assert "[REDACTED:generic_secret]" in out_dict
+
+    unclosed_quote = f'log: password="prefix\\"{suffix}'
+    out_unclosed = sanitizer.sanitize(unclosed_quote)
+    assert suffix not in out_unclosed
+    assert "prefix" not in out_unclosed
+    assert "[REDACTED:generic_secret]" in out_unclosed
 
 
 def test_hostile_exception_raising_in_str_fails_closed() -> None:
@@ -143,10 +176,13 @@ def test_redos_resistance_on_adversarial_inputs() -> None:
     adversarial_inputs = [
         "-----BEGIN " + ("A" * 50_000),
         "password" + (" " * 50_000) + "=abc",
+        'password="' + ("a" * 50_000),
         "https://" + ("a" * 50_000),
         "Bearer " + ("a" * 50_000) + "!",
         "eyJ" + ("a" * 50_000),
         ("a_b_c_" * 10_000),
+        # Oversized token + whitespace exercises linear-time strip_trailing_partial_token.
+        ("a" * 262_143) + " tail",
     ]
 
     start = time.monotonic()

@@ -27,8 +27,9 @@ from agentgate.sanitizer.patterns import (
     _looks_like_path_token,
     classify_standalone_secret,
     looks_high_entropy,
+    strip_trailing_partial_token,
 )
-from agentgate.sanitizer.sanitizer import _decode_utf8_prefix
+from agentgate.sanitizer.sanitizer import _decode_utf8_prefix, _looks_like_json_container
 
 
 def _synthetic_secrets() -> dict[str, str]:
@@ -380,10 +381,42 @@ def test_structured_json_and_json_string_sanitization() -> None:
     }
 
     # JSON primitive (non-container) and malformed JSON fall back cleanly to text path.
+    assert sanitizer.sanitize("") == ""
     assert sanitizer.sanitize('"just a string"') == '"just a string"'
     assert sanitizer.sanitize("{not valid json password=abc}") == (
         "{not valid json password=[REDACTED:generic_secret]}"
     )
+    assert sanitizer.sanitize('{"broken": "json", password=abc') == (
+        '{"broken": "json", password=[REDACTED:generic_secret]'
+    )
+
+    # Embedded JSON/dict-repr with escaped quotes inside values redacts the full credential.
+    escaped_double = r'log: {"password": "prefix\"sensitive-suffix", "user": "alice"}'
+    assert (
+        sanitizer.sanitize(escaped_double)
+        == 'log: {"password": "[REDACTED:generic_secret]", "user": "alice"}'
+    )
+    escaped_single = r"log: {'api_key': 'prefix\'sensitive-suffix', 'user': 'alice'}"
+    assert (
+        sanitizer.sanitize(escaped_single)
+        == "log: {'api_key': '[REDACTED:generic_secret]', 'user': 'alice'}"
+    )
+    escaped_backslash = r'log: {"password": "trailing-slash\\", "user": "alice"}'
+    assert (
+        sanitizer.sanitize(escaped_backslash)
+        == 'log: {"password": "[REDACTED:generic_secret]", "user": "alice"}'
+    )
+
+    # JSON container prefix detection handles objects, arrays, and non-JSON brackets.
+    assert _looks_like_json_container("") is False
+    assert _looks_like_json_container("{") is False
+    assert _looks_like_json_container("[") is False
+    assert _looks_like_json_container("{}") is True
+    assert _looks_like_json_container("[]") is True
+    assert _looks_like_json_container("[true, false]") is True
+    assert _looks_like_json_container("[1, 2, 3]") is True
+    assert _looks_like_json_container("[INFO] plain log line") is False
+    assert _looks_like_json_container("[true_story] plain log") is False
 
 
 def test_max_json_depth_limit() -> None:
@@ -441,16 +474,22 @@ def test_utf8_byte_truncation_and_structured_bounds() -> None:
     assert quote_res["preview"] == ""
     assert len(json.dumps(quote_res, ensure_ascii=False).encode("utf-8")) <= 128
 
-    # Oversized JSON string exceeding max_scan_bytes bypasses JSON parser and uses scan window.
+    # Oversized JSON container exceeding max_scan_bytes fails closed safely.
     scan_limited = DefaultOutputSanitizer(
         max_output_bytes=256,
         max_scan_bytes=512,
         truncation_notice="\n[TRUNCATED]",
     )
     oversized_json_str = json.dumps({"msg": "a" * 800})
-    scan_out = scan_limited.sanitize(oversized_json_str)
+    assert scan_limited.sanitize(oversized_json_str) == SAFE_FALLBACK_MESSAGE
+
+    # Oversized plain text (including bracketed log prefixes) still redacts & truncates.
+    oversized_log = "[INFO] " + ("a" * 800)
+    scan_out = scan_limited.sanitize(oversized_log)
     assert len(scan_out.encode("utf-8")) <= 256
     assert scan_out.endswith("\n[TRUNCATED]")
+    assert strip_trailing_partial_token("prefix tail_token") == "prefix "
+    assert strip_trailing_partial_token("trailing space ") == "trailing space "
 
 
 def test_error_message_scrubbing_and_fail_closed() -> None:

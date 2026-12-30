@@ -67,13 +67,14 @@ def _assignment_pattern(key_alternation: str) -> re.Pattern[str]:
 
     Handles:
     - ``key=value`` / ``key: value``
-    - ``key="quoted value"`` / ``key='quoted value'``
+    - ``key="quoted value"`` / ``key='quoted value'`` (escape-aware for ``\\"`` / ``\\'``)
     - JSON/dict repr embedded in text: ``"key": "value"`` / ``'key': 'value'``
     - Already-redacted ``[REDACTED:...]`` values (preserving idempotency)
     """
     return re.compile(
         rf"(?i)(\b(?:{key_alternation})\b[\"']?[ \t]*[=:][ \t]*)"
-        r"(?:(\")([^\"\r\n]*)(\")|(')([^'\r\n]*)(')"
+        r'(?:(")((?:[^"\\\r\n]|\\[^\r\n])*)("|(?=\r|\n|\Z))'
+        r"|(')((?:[^'\\\r\n]|\\[^\r\n])*)('|(?=\r|\n|\Z))"
         r"|()(\[REDACTED(?::[a-z0-9_]+)?\]|[^\s&;,\]\}\)\"'<>]+)())"
     )
 
@@ -355,7 +356,9 @@ _LOWER_SLUG_RE: Final = re.compile(r"^[a-z][a-z0-9]*(?:[_-][a-z0-9]+){2,}$")
 _UPPER_SLUG_RE: Final = re.compile(r"^[A-Z][A-Z0-9]*(?:[_-][A-Z0-9]+){2,}$")
 _PATH_SEGMENT_RE: Final = re.compile(r"^[a-z0-9._-]+$")
 _CANDIDATE_TOKEN_RE: Final = re.compile(r"[A-Za-z0-9+/_-]{8,}={0,2}")
-_TRAILING_TOKEN_RE: Final = re.compile(r"[A-Za-z0-9+/=_.-]+\Z")
+_TRAILING_TOKEN_CHARS: Final[frozenset[str]] = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/=_.-"
+)
 
 
 def shannon_entropy(token: str) -> float:
@@ -527,5 +530,8 @@ def redact_high_entropy_tokens(
 
 
 def strip_trailing_partial_token(text: str) -> str:
-    """Remove a trailing token fragment when an oversized input is cut before scanning."""
-    return _TRAILING_TOKEN_RE.sub("", text)
+    """Remove a trailing token fragment in linear time when an oversized input is cut."""
+    end = len(text)
+    while end > 0 and text[end - 1] in _TRAILING_TOKEN_CHARS:
+        end -= 1
+    return text[:end]
