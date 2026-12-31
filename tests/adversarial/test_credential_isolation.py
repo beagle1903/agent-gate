@@ -91,6 +91,79 @@ def test_hardcoded_secret_fields_and_prefixes_rejected_without_echo() -> None:
     assert SYNTHETIC_GH_TOKEN not in str(exc_glob.value)
 
 
+def test_secret_used_as_unknown_key_or_duplicate_id_never_leaks_in_config_error() -> None:
+    # 1. Secret used as an unknown YAML key (top-level and nested) must not leak via err['loc'].
+    yaml_unknown_top_key = f"""
+    version: "1"
+    {SYNTHETIC_GH_TOKEN}: true
+    scopes: []
+    """
+    with pytest.raises(BrokerConfigError) as exc_top:
+        parse_broker_config_yaml(yaml_unknown_top_key)
+    assert SYNTHETIC_GH_TOKEN not in str(exc_top.value)
+    assert "<unknown_field>" in str(exc_top.value)
+
+    yaml_unknown_nested_key = f"""
+    version: "1"
+    scopes:
+      - id: github-api
+        tools: ["github_*"]
+        headers:
+          - name: Authorization
+            env_var: GITHUB_TOKEN
+            {SYNTHETIC_AWS_KEY}: "ignored"
+    """
+    with pytest.raises(BrokerConfigError) as exc_nested:
+        parse_broker_config_yaml(yaml_unknown_nested_key)
+    assert SYNTHETIC_AWS_KEY not in str(exc_nested.value)
+    assert "<unknown_field>" in str(exc_nested.value)
+
+    # 2. Secret pasted into duplicate scope IDs must never leak via validator message.
+    yaml_dup_scope_id = f"""
+    version: "1"
+    scopes:
+      - id: "{SYNTHETIC_GH_TOKEN}"
+        tools: ["github_*"]
+        headers: []
+      - id: "{SYNTHETIC_GH_TOKEN}"
+        tools: ["aws_*"]
+        headers: []
+    """
+    with pytest.raises(BrokerConfigError) as exc_dup_scope:
+        parse_broker_config_yaml(yaml_dup_scope_id)
+    assert SYNTHETIC_GH_TOKEN not in str(exc_dup_scope.value)
+    assert "duplicate credential scope id" in str(exc_dup_scope.value)
+
+    # 3. Secret pasted into duplicate header names must never leak via validator message.
+    yaml_dup_header = f"""
+    version: "1"
+    scopes:
+      - id: github-api
+        tools: ["github_*"]
+        headers:
+          - name: "{SYNTHETIC_HIGH_ENTROPY}"
+            env_var: TOK_A
+          - name: "{SYNTHETIC_HIGH_ENTROPY}"
+            env_var: TOK_B
+    """
+    with pytest.raises(BrokerConfigError) as exc_dup_header:
+        parse_broker_config_yaml(yaml_dup_header)
+    assert SYNTHETIC_HIGH_ENTROPY not in str(exc_dup_header.value)
+    assert "duplicate header binding" in str(exc_dup_header.value)
+
+    # 4. Secret used as a duplicate YAML key must never leak via duplicate-key check.
+    yaml_dup_key = f"""
+    version: "1"
+    {SYNTHETIC_GH_TOKEN}: 1
+    {SYNTHETIC_GH_TOKEN}: 2
+    scopes: []
+    """
+    with pytest.raises(BrokerConfigError) as exc_dup_key:
+        parse_broker_config_yaml(yaml_dup_key)
+    assert SYNTHETIC_GH_TOKEN not in str(exc_dup_key.value)
+    assert "<unknown_key>" in str(exc_dup_key.value)
+
+
 # ---------------------------------------------------------------------------
 # CRLF / control-character header injection & malformed secret values
 # ---------------------------------------------------------------------------

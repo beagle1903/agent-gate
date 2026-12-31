@@ -26,6 +26,7 @@ from yaml.nodes import MappingNode
 
 from agentgate.broker.exceptions import BrokerConfigError
 from agentgate.policy.validators import compile_tool_glob
+from agentgate.sanitizer import DefaultOutputSanitizer
 from agentgate.sanitizer.patterns import DEFAULT_SECRET_PATTERNS, redact_high_entropy_tokens
 
 _SCOPE_ID_RE: Final = re.compile(r"\A[A-Za-z0-9][A-Za-z0-9_.-]{0,127}\Z")
@@ -34,6 +35,24 @@ _HTTP_HEADER_NAME_RE: Final = re.compile(r"\A[A-Za-z0-9!#$%&'*+\-.^_`|~]{1,128}\
 _CONTROL_CHAR_RE: Final = re.compile(r"[\x00-\x1f\x7f]")
 _MAX_PREFIX_CHARS: Final = 64
 _MAX_DESCRIPTION_CHARS: Final = 512
+_CONFIG_ERROR_SANITIZER: Final = DefaultOutputSanitizer(max_error_bytes=512)
+
+# Schema-owned field names permitted to appear in validation error paths/messages.
+_KNOWN_SCHEMA_KEYS: Final[frozenset[str]] = frozenset(
+    {
+        "default_behavior",
+        "description",
+        "env_var",
+        "headers",
+        "id",
+        "name",
+        "prefix",
+        "required",
+        "scopes",
+        "tools",
+        "version",
+    }
+)
 
 # Hop-by-hop or framing headers that must never be injected by a credential broker.
 _FORBIDDEN_HEADER_NAMES: Final[frozenset[str]] = frozenset(
@@ -69,7 +88,7 @@ class HeaderBinding(BaseModel):
                 "header name must be a valid ASCII HTTP token without whitespace or control chars"
             )
         if value.lower() in _FORBIDDEN_HEADER_NAMES:
-            raise ValueError(f"header name '{value}' is forbidden for credential injection")
+            raise ValueError(f"header name '{value.lower()}' is forbidden for credential injection")
         return value
 
     @field_validator("env_var")
@@ -145,10 +164,10 @@ class CredentialScope(BaseModel):
         cls, value: tuple[HeaderBinding, ...]
     ) -> tuple[HeaderBinding, ...]:
         seen: set[str] = set()
-        for binding in value:
+        for idx, binding in enumerate(value):
             lowered = binding.name.lower()
             if lowered in seen:
-                raise ValueError(f"duplicate header binding '{binding.name}' in credential scope")
+                raise ValueError(f"duplicate header binding at index {idx} in credential scope")
             seen.add(lowered)
         return value
 
@@ -187,22 +206,24 @@ class CredentialConfig(BaseModel):
         cls, value: tuple[CredentialScope, ...]
     ) -> tuple[CredentialScope, ...]:
         seen: set[str] = set()
-        for scope in value:
+        for idx, scope in enumerate(value):
             if scope.id in seen:
-                raise ValueError(f"duplicate credential scope id '{scope.id}'")
+                raise ValueError(f"duplicate credential scope id at index {idx}")
             seen.add(scope.id)
         return value
 
 
 def _check_no_duplicate_yaml_keys(node: yaml.Node) -> None:
-    """Recursively reject duplicate YAML mapping keys."""
+    """Recursively reject duplicate YAML mapping keys without echoing unknown keys."""
     if isinstance(node, MappingNode):
         seen_keys: set[tuple[str, str]] = set()
         for key_node, value_node in node.value:
-            key_signature = (key_node.tag, str(key_node.value))
+            key_text = str(key_node.value)
+            key_signature = (key_node.tag, key_text)
             if key_signature in seen_keys:
+                safe_key = key_text if key_text in _KNOWN_SCHEMA_KEYS else "<unknown_key>"
                 raise BrokerConfigError(
-                    f"Duplicate YAML key '{key_node.value}' detected in broker configuration."
+                    f"Duplicate YAML key '{safe_key}' detected in broker configuration."
                 )
             seen_keys.add(key_signature)
             _check_no_duplicate_yaml_keys(value_node)
@@ -212,8 +233,9 @@ def _check_no_duplicate_yaml_keys(node: yaml.Node) -> None:
 
 
 def _format_yaml_error(exc: yaml.YAMLError) -> str:
-    """Format a YAML error without echoing raw line snippets that could contain secrets."""
-    problem = getattr(exc, "problem", None) or type(exc).__name__
+    """Format a YAML error without echoing raw line snippets or secrets."""
+    raw_problem = getattr(exc, "problem", None) or type(exc).__name__
+    problem = _CONFIG_ERROR_SANITIZER.sanitize_error(str(raw_problem), include_type=False)
     mark = getattr(exc, "problem_mark", None)
     if mark is not None:
         return (
@@ -223,12 +245,28 @@ def _format_yaml_error(exc: yaml.YAMLError) -> str:
     return f"Failed to parse broker config YAML: {problem}"
 
 
+def _format_error_location(loc: tuple[int | str, ...]) -> str:
+    """Render a Pydantic error location using only schema-owned field names and indices."""
+    if not loc:
+        return "<config>"
+    safe_parts: list[str] = []
+    for part in loc:
+        if isinstance(part, int):
+            safe_parts.append(str(part))
+        elif isinstance(part, str) and part in _KNOWN_SCHEMA_KEYS:
+            safe_parts.append(part)
+        else:
+            safe_parts.append("<unknown_field>")
+    return ".".join(safe_parts)
+
+
 def _format_validation_error(exc: ValidationError) -> str:
-    """Format Pydantic validation errors strictly without echoing raw input values."""
+    """Format Pydantic validation errors strictly without echoing raw input values or keys."""
     parts: list[str] = []
     for err in exc.errors(include_url=False, include_input=False):
-        location = ".".join(str(part) for part in err["loc"]) or "<config>"
-        parts.append(f"{location}: {err['msg']}")
+        location = _format_error_location(err["loc"])
+        safe_msg = _CONFIG_ERROR_SANITIZER.sanitize_error(str(err["msg"]), include_type=False)
+        parts.append(f"{location}: {safe_msg}")
     return "; ".join(parts)
 
 
