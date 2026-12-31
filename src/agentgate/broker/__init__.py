@@ -7,6 +7,25 @@ from __future__ import annotations
 
 from typing import Protocol
 
+from agentgate.broker.config import (
+    CredentialConfig,
+    CredentialScope,
+    HeaderBinding,
+    load_broker_config,
+    parse_broker_config_yaml,
+)
+from agentgate.broker.env import (
+    EnvCredentialBroker,
+    SecretHeaders,
+    SecretLookup,
+    SecretProvider,
+)
+from agentgate.broker.exceptions import (
+    BrokerConfigError,
+    BrokerError,
+    CredentialAuthorizationError,
+    CredentialResolutionError,
+)
 from agentgate.types import ToolRequest
 
 
@@ -18,4 +37,19 @@ class CredentialBroker(Protocol):
         ...
 
 
-__all__ = ["CredentialBroker"]
+__all__ = [
+    "BrokerConfigError",
+    "BrokerError",
+    "CredentialAuthorizationError",
+    "CredentialBroker",
+    "CredentialConfig",
+    "CredentialResolutionError",
+    "CredentialScope",
+    "EnvCredentialBroker",
+    "HeaderBinding",
+    "SecretHeaders",
+    "SecretLookup",
+    "SecretProvider",
+    "load_broker_config",
+    "parse_broker_config_yaml",
+]

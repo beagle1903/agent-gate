@@ -294,6 +294,63 @@ asyncio.run(main())
 
 ---
 
+## Scoped Credential Broker (`agentgate.broker`)
+
+Upstream API tokens and session credentials are resolved only at the upstream execution boundary after deterministic authorization succeeds, keeping raw credentials completely isolated from the AI agent, logs, and error messages.
+
+### Credential Mapping Example (`credentials.yaml`)
+
+```yaml
+version: "1"
+default_behavior: deny  # Fail closed when a tool matches no scope; set "empty" to opt in to no headers
+
+scopes:
+  - id: public-readonly
+    tools: ["public_docs_*"]
+    headers: []  # Explicitly unauthenticated scope
+
+  - id: github-api
+    tools: ["github_*"]
+    headers:
+      - name: Authorization
+        env_var: GITHUB_API_TOKEN
+        prefix: "Bearer "
+        required: true
+      - name: X-GitHub-Api-Version
+        env_var: GITHUB_API_VERSION
+        required: false
+```
+
+### Security Controls
+
+- **Zero Hardcoded Secrets:** Credential scopes reference environment variables (`env_var`) or pluggable `SecretProvider` backends—unknown fields (`extra="forbid"`), duplicate YAML keys, literal secrets in `prefix`, and hop-by-hop framing headers (`Host`, `Transfer-Encoding`, `Content-Length`, etc.) are rejected with sanitized errors that never echo raw inputs or YAML snippets.
+- **Authorization-Gated Resolution:** `resolve_authorized_headers()` (and `resolve_headers(..., decision=...)`) resolves credentials only for `Action.ALLOW` or `Action.REQUIRE_APPROVAL` paired with `ApprovalOutcome.APPROVED`. `DENY`, `DRY_RUN`, and unapproved calls fail closed with `CredentialAuthorizationError` without ever querying the secret backend.
+- **Least-Privilege First-Match Scoping:** The first matching `CredentialScope` determines injected headers so narrow unauthenticated scopes never inherit broader wildcard credentials; unmatched tools fail closed under `default_behavior: deny`.
+- **Fail-Closed Validation & Redacted Representations:** Missing required secrets, blank values, CRLF/control characters in secret values, and backend lookup errors raise sanitized `CredentialResolutionError` messages with zero secret leakage. Returned `SecretHeaders` (a `dict[str, str]` subclass) and `EnvCredentialBroker` mask values as `[REDACTED]` in `repr()`, `str()`, formatting, and logs.
+
+```python
+import asyncio
+from agentgate.broker import EnvCredentialBroker
+from agentgate.types import Action, Decision, ToolRequest
+
+async def main() -> None:
+    broker = EnvCredentialBroker.from_file("credentials.yaml", require_decision=True)
+    request = ToolRequest(
+        tool_name="github_list_repos",
+        arguments={"org": "agentgate"},
+        session_id="sess-001",
+        agent_id="agent-001",
+    )
+    decision = Decision(action=Action.ALLOW, rule_id="allow-github-readonly")
+    headers = await broker.resolve_authorized_headers(request, decision)
+    # Safe to log repr(headers) -> SecretHeaders({'Authorization': '[REDACTED]'})
+    assert "Authorization" in headers
+
+asyncio.run(main())
+```
+
+---
+
 ## Repository Structure
 
 ```text
