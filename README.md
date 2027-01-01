@@ -351,13 +351,52 @@ asyncio.run(main())
 
 ---
 
+## Transparent MCP Proxy & CLI (`agentgate.proxy`, `agentgate.pipeline`, `agentgate`)
+
+AgentGate exposes a transparent MCP proxy supporting both `stdio` and Streamable HTTP transports. Transport framing in `agentgate.proxy` is strictly decoupled from policy evaluation, approval, credential brokering, output sanitization, and hash-chained auditing in `agentgate.pipeline`.
+
+### Request Pipeline (Fail-Closed)
+
+1. **Validate:** Parse untrusted MCP tool call payloads into a strict `ToolRequest`.
+2. **Evaluate:** Run deterministic rules via `PolicyEngine` (`allow` / `deny` / `dry_run` / `require_approval`).
+3. **Approve (if required):** Pause at `CLIApprovalProvider`; `DENIED`, `TIMEOUT`, or missing approval providers abort immediately.
+4. **Dry-Run (if matched):** Return a deterministic simulated response with redacted arguments without resolving credentials or calling upstream.
+5. **Broker Credentials:** Resolve scoped headers via `EnvCredentialBroker` strictly for authorized executions.
+6. **Persist Audit Record:** Write and `fsync` the hash-chained `AuditRecord` **before** upstream execution so any audit failure blocks side effects.
+7. **Forward & Sanitize:** Invoke the upstream MCP server and scrub outputs/errors via `DefaultOutputSanitizer` before returning results to the agent.
+
+### CLI Usage
+
+```bash
+# Proxy a local stdio upstream MCP server over stdio (standard MCP client mode)
+agentgate \
+  --policy examples/policies/starter-policy.yaml \
+  --audit-log ./audit.jsonl \
+  --approval-timeout 30 \
+  -- python path/to/upstream_mcp_server.py
+
+# Proxy a remote Streamable HTTP MCP server with scoped credentials
+agentgate \
+  --policy examples/policies/starter-policy.yaml \
+  --audit-log ./audit.jsonl \
+  --credentials ./credentials.yaml \
+  --transport streamable-http \
+  --host 127.0.0.1 \
+  --port 8080 \
+  --upstream-url https://mcp.internal.example.com/mcp
+```
+
+---
+
 ## Repository Structure
 
 ```text
 agent-gate/
 ├── src/agentgate/
 │   ├── types.py        # Core fail-closed domain models (Pydantic v2)
-│   ├── proxy/          # MCP / HTTP tool-call proxy & transport layer
+│   ├── pipeline.py     # End-to-end fail-closed request pipeline
+│   ├── cli.py          # `agentgate` CLI entrypoint
+│   ├── proxy/          # Pure MCP stdio & Streamable HTTP transport layer
 │   ├── policy/         # Policy loader, matcher, and deterministic evaluator
 │   ├── approval/       # Human-in-the-loop approval hooks (CLI, webhook)
 │   ├── broker/         # Scoped credential injection (env/vault/STS)
