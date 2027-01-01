@@ -1,0 +1,65 @@
+version: "1"
+default_action: deny
+
+rules:
+  - id: allow-repo-issues
+    tools: ["repo_get_issue"]
+    conditions:
+      required_args: ["repo", "issue_number"]
+      allowed_args: ["repo", "issue_number"]
+    action: allow
+    reason: "Allow read-only repository issue triage."
+
+  - id: allow-workspace-file-reads
+    tools: ["repo_read_file"]
+    conditions:
+      required_args: ["path"]
+      allowed_args: ["path"]
+      arg_path_prefixes:
+        path: ["/workspace/app"]
+    action: allow
+    reason: "Allow reading files strictly inside /workspace/app."
+
+  - id: block-ssrf-private-ips
+    tools: ["http_fetch"]
+    conditions:
+      arg_blocks_cidr:
+        url: ["169.254.169.254/32", "10.0.0.0/8", "127.0.0.0/8", "192.168.0.0/16"]
+    action: deny
+    reason: "Requests to cloud metadata or internal networks are blocked."
+
+  - id: allow-public-http-fetch
+    tools: ["http_fetch"]
+    conditions:
+      required_args: ["url"]
+      allowed_args: ["url"]
+    action: allow
+    reason: "Allow fetching public HTTPS endpoints not matched by SSRF rules."
+
+  - id: allow-readonly-s3-public
+    tools: ["aws_s3_list_objects"]
+    conditions:
+      required_args: ["bucket"]
+      allowed_args: ["bucket", "prefix"]
+      arg_matches:
+        bucket: "^company-public-[a-z0-9-]+$"
+    action: allow
+    reason: "Allow listing objects in public company S3 buckets."
+
+  - id: block-iam-escalation
+    tools: ["aws_iam_create_access_key", "aws_iam_attach_*"]
+    action: deny
+    reason: "IAM privilege modification is prohibited for autonomous agents."
+
+  - id: approve-destructive-k8s
+    tools: ["k8s_delete_*", "k8s_apply_*"]
+    conditions:
+      arg_matches:
+        namespace: "^(prod|production)$"
+    action: require_approval
+    reason: "Production Kubernetes mutations require human approval."
+
+  - id: dry-run-terraform
+    tools: ["terraform_apply"]
+    action: dry_run
+    reason: "Infrastructure mutations execute in dry-run simulation mode."

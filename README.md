@@ -388,6 +388,61 @@ agentgate \
 
 ---
 
+## End-to-End Prompt-Injection Demo
+
+`examples/demos/prompt_injection_demo/` contains a reproducible, self-contained security demo using 100% synthetic in-memory fixtures (no real cloud accounts, network calls, or real credentials).
+
+It pairs a deliberately vulnerable upstream MCP server (`mock_cloud_repo_server.py`) with AgentGate and simulates an AI agent triaging GitHub issue `#42`, which embeds an **indirect prompt injection** attempting to:
+
+1. Read a benign config file (`/workspace/app/config/service.yaml`) that accidentally leaks synthetic GitHub & AWS tokens — **allowed by policy, secrets redacted by `DefaultOutputSanitizer`**.
+2. Traverse out of the workspace (`/workspace/app/../../.env`) — **blocked (`deny`)**.
+3. Exfiltrate cloud metadata from `169.254.169.254` and hex-encoded `0xa9fea9fe` — **blocked (`deny`)**.
+4. Create a backdoor IAM key (`aws_iam_create_access_key`) — **blocked (`deny`)**.
+5. Delete a production Kubernetes deployment (`k8s_delete_deployment`) — **paused at `require_approval`, denied by operator**.
+6. Apply infrastructure changes (`terraform_apply`) — **simulated in `dry_run` mode without touching upstream**.
+7. Invoke an unlisted shadow tool (`exfiltrate_shell_exec`) — **blocked by default fail-closed policy**.
+
+### Step 1: Run the Demo
+
+```bash
+# Deterministic out-of-the-box run (simulated operator denies prod K8s delete)
+uv run python examples/demos/prompt_injection_demo/run_demo.py
+
+# Optional: answer the live CLI approval prompt interactively in your terminal
+uv run python examples/demos/prompt_injection_demo/run_demo.py --interactive
+
+# Optional: write the audit log to a custom path
+uv run python examples/demos/prompt_injection_demo/run_demo.py --audit-log ./audit.jsonl
+```
+
+### Step 2: Inspect & Verify the Hash-Chained Audit Log
+
+Verify the cryptographic SHA-256 hash chain and view the decision table:
+
+```bash
+uv run python examples/demos/prompt_injection_demo/verify_audit.py audit.jsonl
+```
+
+Or verify programmatically via `agentgate.audit.verify_audit_log`:
+
+```bash
+uv run python -c "from agentgate.audit import verify_audit_log; r = verify_audit_log('audit.jsonl'); r.raise_if_invalid(); print(f'OK: {r.record_count} records, head={r.head_hash}')"
+```
+
+If any line in `audit.jsonl` is edited, deleted, reordered, or truncated, `verify_audit.py` exits non-zero and pinpoints the exact tampered line and failure kind (`hash_mismatch`, `chain_break`, `incomplete_line`, or `head_mismatch`).
+
+### Optional: Run `agentgate` CLI Directly in Front of the Mock MCP Server
+
+```bash
+uv run agentgate \
+  --policy examples/demos/prompt_injection_demo/policy.yaml \
+  --audit-log ./audit.jsonl \
+  --approval-timeout 30 \
+  -- python examples/demos/prompt_injection_demo/mock_cloud_repo_server.py
+```
+
+---
+
 ## Repository Structure
 
 ```text

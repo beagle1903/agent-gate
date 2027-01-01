@@ -571,3 +571,68 @@ async def test_broken_streams_and_internal_errors_fail_closed_without_leaking() 
     )
     assert res_invalid.outcome is ApprovalOutcome.DENIED
     assert res_invalid.approver is None
+
+
+# ---------------------------------------------------------------------------
+# EOF, malformed, homoglyph, and non-UTF-8 operator responses fail closed
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "operator_input",
+    [
+        "",  # Immediate EOF
+        "\n",  # Empty Enter (default N)
+        "   \t  \n",  # Whitespace only
+        "no\n",
+        "maybe\n",
+        "yes please\n",
+        "y!\n",
+        "Y E S\n",
+        "true\n",
+        "1\n",
+        "approved\n",
+        "y\x00\n",  # Null-byte suffix
+        "\uff59\uff45\uff53\n",  # Fullwidth "yes"
+        "\u0443es\n",  # Cyrillic 'у' homoglyph
+        "y;yes\n",
+    ],
+)
+async def test_eof_and_malformed_operator_responses_fail_closed(
+    operator_input: str,
+) -> None:
+    provider = CLIApprovalProvider(
+        input_stream=io.StringIO(operator_input),
+        output_stream=io.StringIO(),
+        operator_id="alice",
+    )
+    result = await provider.request_approval_result(_req(), _dec(), timeout_seconds=2.0)
+    assert result.outcome is ApprovalOutcome.DENIED
+    if operator_input == "":
+        assert result.approver is None
+
+
+async def test_invalid_utf8_bytes_from_async_stream_fail_closed() -> None:
+    reader = asyncio.StreamReader()
+    reader.feed_data(b"\xff\xfe\xfd\n")
+    reader.feed_eof()
+    provider = CLIApprovalProvider(
+        input_stream=reader,
+        output_stream=io.StringIO(),
+        operator_id="alice",
+    )
+    result = await provider.request_approval_result(_req(), _dec(), timeout_seconds=2.0)
+    assert result.outcome is ApprovalOutcome.DENIED
+
+
+async def test_closed_input_stream_fails_closed() -> None:
+    closed_in = io.StringIO("yes\n")
+    closed_in.close()
+    provider = CLIApprovalProvider(
+        input_stream=closed_in,
+        output_stream=io.StringIO(),
+        operator_id="alice",
+    )
+    result = await provider.request_approval_result(_req(), _dec(), timeout_seconds=2.0)
+    assert result.outcome is ApprovalOutcome.DENIED
+    assert result.approver is None
