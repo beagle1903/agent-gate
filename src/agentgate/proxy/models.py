@@ -133,8 +133,12 @@ class ToolCallHandler(Protocol):
         """Process a single untrusted MCP ``tools/call`` invocation."""
         ...
 
-    async def list_tools(self) -> mcp_types.ListToolsResult:
-        """Return the tool catalog exposed to MCP clients."""
+    async def list_tools(
+        self,
+        *,
+        params: mcp_types.PaginatedRequestParams | None = None,
+    ) -> mcp_types.ListToolsResult:
+        """Return the tool catalog exposed to MCP clients (preserving pagination)."""
         ...
 
 

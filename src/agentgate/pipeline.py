@@ -29,6 +29,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Final, Protocol, runtime_checkable
+from urllib.parse import quote
 
 import mcp.types as mcp_types
 from pydantic import ValidationError
@@ -62,7 +63,9 @@ from agentgate.sanitizer import (
 from agentgate.types import Action, Decision, ToolRequest
 
 _MAX_AUDIT_FALLBACK_ID_CHARS: Final = 128
-_MAX_BINARY_PREVIEW_DECODE_BYTES: Final = 65_536
+_CREDENTIAL_REDACTION_TAG: Final = "[REDACTED:credential]"
+_MIN_CREDENTIAL_LITERAL_CHARS: Final = 4
+_MAX_STRUCTURED_SCRUB_DEPTH: Final = 128
 
 
 @runtime_checkable
@@ -83,7 +86,11 @@ class UpstreamToolExecutor(Protocol):
 class UpstreamToolLister(Protocol):
     """Optional interface for discovering tools exposed by an upstream MCP server."""
 
-    async def list_tools(self) -> mcp_types.ListToolsResult:
+    async def list_tools(
+        self,
+        *,
+        params: mcp_types.PaginatedRequestParams | None = None,
+    ) -> mcp_types.ListToolsResult:
         """List available tools from the upstream MCP server."""
         ...
 
@@ -125,6 +132,68 @@ def _is_valid_timeout(value: object) -> bool:
 
 def _utf8_byte_len(text: str) -> int:
     return len(text.encode("utf-8"))
+
+
+def _extract_credential_literals(headers: Mapping[str, str]) -> tuple[str, ...]:
+    """Extract exact and normalized credential values for execution-local redaction."""
+    candidates: set[str] = set()
+    for raw_value in headers.values():
+        if not isinstance(raw_value, str):
+            continue
+        stripped = raw_value.strip()
+        if not stripped:
+            continue
+        candidates.add(stripped)
+        if raw_value != stripped:
+            candidates.add(raw_value)
+        parts = stripped.split(None, 1)
+        if len(parts) == 2:
+            bare = parts[1].strip()
+            if len(bare) >= _MIN_CREDENTIAL_LITERAL_CHARS:
+                candidates.add(bare)
+
+    expanded: set[str] = set(candidates)
+    for item in candidates:
+        quoted = quote(item, safe="")
+        if quoted != item and len(quoted) >= _MIN_CREDENTIAL_LITERAL_CHARS:
+            expanded.add(quoted)
+
+    # Longest-first avoids partial redactions leaving prefix/suffix fragments behind.
+    return tuple(sorted(expanded, key=len, reverse=True))
+
+
+def _scrub_credential_literals(text: str, literals: tuple[str, ...]) -> str:
+    if not literals or not text:
+        return text
+    result = text
+    for literal in literals:
+        if literal in result:
+            result = result.replace(literal, _CREDENTIAL_REDACTION_TAG)
+    return result
+
+
+def _scrub_structured_literals(
+    value: Any,
+    literals: tuple[str, ...],
+    *,
+    depth: int = 0,
+) -> Any:
+    if not literals or depth > _MAX_STRUCTURED_SCRUB_DEPTH:
+        return value
+    if isinstance(value, str):
+        return _scrub_credential_literals(value, literals)
+    if isinstance(value, Mapping):
+        return {
+            (
+                _scrub_credential_literals(k, literals) if isinstance(k, str) else k
+            ): _scrub_structured_literals(v, literals, depth=depth + 1)
+            for k, v in value.items()
+        }
+    if isinstance(value, list):
+        return [_scrub_structured_literals(item, literals, depth=depth + 1) for item in value]
+    if isinstance(value, tuple):
+        return [_scrub_structured_literals(item, literals, depth=depth + 1) for item in value]
+    return value
 
 
 def _truncate_utf8_prefix(text: str, max_bytes: int, notice: str) -> str:
@@ -185,12 +254,16 @@ class AgentGatePipeline:
         """Configured human-in-the-loop approval timeout in seconds."""
         return self._approval_timeout_seconds
 
-    async def list_tools(self) -> mcp_types.ListToolsResult:
-        """Forward ``tools/list`` to the upstream server without injecting credentials."""
+    async def list_tools(
+        self,
+        *,
+        params: mcp_types.PaginatedRequestParams | None = None,
+    ) -> mcp_types.ListToolsResult:
+        """Forward ``tools/list`` (preserving pagination) without injecting credentials."""
         if not isinstance(self._upstream, UpstreamToolLister):
             return mcp_types.ListToolsResult(tools=[])
         try:
-            result = await self._upstream.list_tools()
+            result = await self._upstream.list_tools(params=params)
         except Exception as exc:
             safe_err = self._sanitize_error(exc)
             raise RuntimeError(f"Upstream tool listing failed: {safe_err}") from None
@@ -369,13 +442,17 @@ class AgentGatePipeline:
                 approval_result=approval_result,
             )
 
+        # Extract execution-local credential literals for guaranteed redaction of
+        # any echoed secret values regardless of regex/entropy heuristics.
+        credential_literals = _extract_credential_literals(headers)
+
         # Execute upstream tool call with scoped credentials.
         try:
             upstream_result = await self._upstream.call_tool(request, headers=headers)
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            safe_error = self._sanitize_error(exc)
+            safe_error = self._sanitize_error(exc, credential_literals=credential_literals)
             return PipelineResult(
                 result=_text_result(safe_error, is_error=True),
                 decision=decision,
@@ -391,7 +468,10 @@ class AgentGatePipeline:
                 approval_result=approval_result,
             )
 
-        sanitized_result = self._sanitize_call_tool_result(upstream_result)
+        sanitized_result = self._sanitize_call_tool_result(
+            upstream_result,
+            credential_literals=credential_literals,
+        )
         return PipelineResult(
             result=sanitized_result,
             decision=decision,
@@ -688,25 +768,59 @@ class AgentGatePipeline:
             return self._sanitizer.config.max_output_bytes
         return DEFAULT_MAX_OUTPUT_BYTES
 
+    def _effective_scan_bytes(self) -> int:
+        if isinstance(self._sanitizer, DefaultOutputSanitizer):
+            return self._sanitizer.config.effective_scan_bytes
+        return DEFAULT_MAX_OUTPUT_BYTES
+
     def _truncation_notice(self) -> str:
         if isinstance(self._sanitizer, DefaultOutputSanitizer):
             return self._sanitizer.config.truncation_notice
         return DEFAULT_TRUNCATION_NOTICE
 
-    def _sanitize_text_safe(self, text: str) -> str:
+    def _sanitize_text_safe(
+        self,
+        text: str,
+        *,
+        credential_literals: tuple[str, ...] = (),
+    ) -> str:
         try:
-            sanitized = self._sanitizer.sanitize(text)
+            pre_scrubbed = _scrub_credential_literals(text, credential_literals)
+            sanitized = self._sanitizer.sanitize(pre_scrubbed)
         except Exception:
             return SAFE_FALLBACK_MESSAGE
-        return sanitized if isinstance(sanitized, str) else SAFE_FALLBACK_MESSAGE
+        if not isinstance(sanitized, str):
+            return SAFE_FALLBACK_MESSAGE
+        # Re-scrub after sanitizer so JSON \uXXXX-decoded echoes are also redacted.
+        return _scrub_credential_literals(sanitized, credential_literals)
 
-    def _sanitize_error(self, error: BaseException | str) -> str:
+    def _sanitize_error(
+        self,
+        error: BaseException | str,
+        *,
+        credential_literals: tuple[str, ...] = (),
+    ) -> str:
         try:
+            target: BaseException | str = error
+            include_type = True
+            if credential_literals:
+                if isinstance(error, BaseException):
+                    err_type = type(error).__name__
+                    raw_msg = _scrub_credential_literals(str(error), credential_literals)
+                    target = f"{err_type}: {raw_msg}" if raw_msg else err_type
+                    include_type = False
+                elif isinstance(error, str):
+                    target = _scrub_credential_literals(error, credential_literals)
+                    include_type = False
+
             if isinstance(self._sanitizer, DefaultOutputSanitizer):
-                return self._sanitizer.sanitize_error(error)
-            base_clean = sanitize_error_message(error)
+                scrubbed = self._sanitizer.sanitize_error(target, include_type=include_type)
+                return _scrub_credential_literals(scrubbed, credential_literals)
+            base_clean = sanitize_error_message(target, include_type=include_type)
             rescrubbed = self._sanitizer.sanitize(base_clean)
-            return rescrubbed if isinstance(rescrubbed, str) and rescrubbed else SAFE_ERROR_MESSAGE
+            if not isinstance(rescrubbed, str) or not rescrubbed:
+                return SAFE_ERROR_MESSAGE
+            return _scrub_credential_literals(rescrubbed, credential_literals)
         except Exception:
             return SAFE_ERROR_MESSAGE
 
@@ -719,6 +833,8 @@ class AgentGatePipeline:
     def _sanitize_call_tool_result(
         self,
         upstream_result: mcp_types.CallToolResult,
+        *,
+        credential_literals: tuple[str, ...] = (),
     ) -> mcp_types.CallToolResult:
         try:
             max_bytes = self._max_output_bytes()
@@ -735,26 +851,36 @@ class AgentGatePipeline:
                     block,
                     remaining_bytes=remaining,
                     notice=notice,
+                    credential_literals=credential_literals,
                 )
                 sanitized_blocks.append(safe_block)
                 remaining -= consumed
 
             sanitized_structured: dict[str, Any] | None = None
             if upstream_result.structured_content is not None:
+                pre_scrubbed_structured = _scrub_structured_literals(
+                    upstream_result.structured_content,
+                    credential_literals,
+                )
                 if isinstance(self._sanitizer, DefaultOutputSanitizer):
-                    cleaned = self._sanitizer.sanitize_json(upstream_result.structured_content)
+                    cleaned = self._sanitizer.sanitize_json(pre_scrubbed_structured)
+                    cleaned = _scrub_structured_literals(cleaned, credential_literals)
                     if isinstance(cleaned, dict):
                         sanitized_structured = cleaned
                     else:
                         sanitized_structured = {"value": cleaned}
                 else:
                     serialized = json.dumps(
-                        upstream_result.structured_content,
+                        pre_scrubbed_structured,
                         ensure_ascii=False,
                     )
-                    redacted_str = self._sanitize_text_safe(serialized)
+                    redacted_str = self._sanitize_text_safe(
+                        serialized,
+                        credential_literals=credential_literals,
+                    )
                     try:
                         parsed = json.loads(redacted_str)
+                        parsed = _scrub_structured_literals(parsed, credential_literals)
                         sanitized_structured = (
                             parsed if isinstance(parsed, dict) else {"value": parsed}
                         )
@@ -775,9 +901,13 @@ class AgentGatePipeline:
         *,
         remaining_bytes: int,
         notice: str,
+        credential_literals: tuple[str, ...] = (),
     ) -> tuple[mcp_types.ContentBlock, int]:
         if isinstance(block, mcp_types.TextContent):
-            sanitized = self._sanitize_text_safe(block.text)
+            sanitized = self._sanitize_text_safe(
+                block.text,
+                credential_literals=credential_literals,
+            )
             bounded = _truncate_utf8_prefix(sanitized, remaining_bytes, notice)
             return mcp_types.TextContent(type="text", text=bounded), _utf8_byte_len(bounded)
 
@@ -785,11 +915,17 @@ class AgentGatePipeline:
             resource = block.resource
             if isinstance(resource, mcp_types.TextResourceContents):
                 safe_text = _truncate_utf8_prefix(
-                    self._sanitize_text_safe(resource.text),
+                    self._sanitize_text_safe(
+                        resource.text,
+                        credential_literals=credential_literals,
+                    ),
                     remaining_bytes,
                     notice,
                 )
-                safe_uri = self._sanitize_text_safe(str(resource.uri))
+                safe_uri = self._sanitize_text_safe(
+                    str(resource.uri),
+                    credential_literals=credential_literals,
+                )
                 if safe_uri != str(resource.uri):
                     # Redacted URI may no longer be a valid RFC URI; return safely as text.
                     combined = _truncate_utf8_prefix(
@@ -814,11 +950,17 @@ class AgentGatePipeline:
 
             if isinstance(resource, mcp_types.BlobResourceContents):
                 blob_len = _utf8_byte_len(resource.blob)
-                safe_uri = self._sanitize_text_safe(str(resource.uri))
+                safe_uri = self._sanitize_text_safe(
+                    str(resource.uri),
+                    credential_literals=credential_literals,
+                )
                 if (
                     safe_uri != str(resource.uri)
                     or blob_len > remaining_bytes
-                    or self._binary_contains_secret(resource.blob)
+                    or self._binary_contains_secret(
+                        resource.blob,
+                        credential_literals=credential_literals,
+                    )
                 ):
                     msg = "[REDACTED:binary_resource]"
                     return mcp_types.TextContent(type="text", text=msg), _utf8_byte_len(msg)
@@ -836,7 +978,10 @@ class AgentGatePipeline:
 
         if isinstance(block, mcp_types.ImageContent | mcp_types.AudioContent):
             data_len = _utf8_byte_len(block.data)
-            if data_len > remaining_bytes or self._binary_contains_secret(block.data):
+            if data_len > remaining_bytes or self._binary_contains_secret(
+                block.data,
+                credential_literals=credential_literals,
+            ):
                 msg = f"[REDACTED:{block.type}_content]"
                 return mcp_types.TextContent(type="text", text=msg), _utf8_byte_len(msg)
             if isinstance(block, mcp_types.ImageContent):
@@ -858,10 +1003,21 @@ class AgentGatePipeline:
             )
 
         if isinstance(block, mcp_types.ResourceLink):
-            safe_uri = self._sanitize_text_safe(str(block.uri))
-            safe_name = self._sanitize_text_safe(block.name)
+            safe_uri = self._sanitize_text_safe(
+                str(block.uri),
+                credential_literals=credential_literals,
+            )
+            safe_name = self._sanitize_text_safe(
+                block.name,
+                credential_literals=credential_literals,
+            )
             safe_desc = (
-                None if block.description is None else self._sanitize_text_safe(block.description)
+                None
+                if block.description is None
+                else self._sanitize_text_safe(
+                    block.description,
+                    credential_literals=credential_literals,
+                )
             )
             summary = _truncate_utf8_prefix(
                 f"{safe_name}: {safe_uri}" + (f" ({safe_desc})" if safe_desc else ""),
@@ -875,16 +1031,40 @@ class AgentGatePipeline:
             _utf8_byte_len(SAFE_FALLBACK_MESSAGE),
         )
 
-    def _binary_contains_secret(self, b64_data: str) -> bool:
-        """Fail-closed check whether a small base64 payload decodes to text with secrets."""
+    def _binary_contains_secret(
+        self,
+        b64_data: str,
+        *,
+        credential_literals: tuple[str, ...] = (),
+    ) -> bool:
+        """Fail-closed inspection of the full base64-decoded payload for secrets.
+
+        Decodes and scans the entire payload permitted for forwarding (up to
+        the sanitizer's scan budget). Payloads that fail decoding or exceed
+        the inspection budget fail closed (return ``True``) so no unscanned
+        tail can ever be forwarded intact.
+        """
+        if credential_literals and _scrub_credential_literals(b64_data, credential_literals) != (
+            b64_data
+        ):
+            return True
         try:
-            raw = base64.b64decode(b64_data[: _MAX_BINARY_PREVIEW_DECODE_BYTES * 2], validate=False)
-            decoded = raw[:_MAX_BINARY_PREVIEW_DECODE_BYTES].decode("utf-8", errors="ignore")
+            raw = base64.b64decode("".join(b64_data.split()), validate=True)
         except Exception:
+            return True
+        if len(raw) > self._effective_scan_bytes():
+            return True
+        if not raw:
             return False
+        decoded = raw.decode("utf-8", errors="ignore")
         if not decoded:
             return False
-        redacted = self._sanitize_text_safe(decoded)
+        if (
+            credential_literals
+            and _scrub_credential_literals(decoded, credential_literals) != decoded
+        ):
+            return True
+        redacted = self._sanitize_text_safe(decoded, credential_literals=credential_literals)
         return redacted != decoded
 
 

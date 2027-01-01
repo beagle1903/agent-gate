@@ -69,7 +69,12 @@ class RecordingUpstream:
         self.calls.append(request)
         return self._result
 
-    async def list_tools(self) -> mcp_types.ListToolsResult:
+    async def list_tools(
+        self,
+        *,
+        params: mcp_types.PaginatedRequestParams | None = None,
+    ) -> mcp_types.ListToolsResult:
+        del params
         return mcp_types.ListToolsResult(tools=[])
 
 
@@ -217,7 +222,12 @@ async def test_proxy_server_fails_closed_when_handler_crashes_or_returns_invalid
                 raise RuntimeError(f"internal crash leaking {gh_fixture}")
             return {"not": "a CallToolResult"}
 
-        async def list_tools(self) -> mcp_types.ListToolsResult:
+        async def list_tools(
+            self,
+            *,
+            params: mcp_types.PaginatedRequestParams | None = None,
+        ) -> mcp_types.ListToolsResult:
+            del params
             raise RuntimeError(f"list crash leaking {gh_fixture}")
 
     proxy = MCPProxyServer(HostileHandler())
@@ -326,3 +336,75 @@ async def test_unserializable_arguments_on_allow_cannot_bypass_audit_and_execute
     assert outcome.result.is_error is True
     assert outcome.decision.action is Action.DENY
     assert upstream.calls == []
+
+
+async def test_binary_payload_secret_beyond_64k_prefix_is_redacted() -> None:
+    """Secrets placed after 65,536 bytes inside a larger binary payload must never bypass scan."""
+    import base64
+
+    gh_fixture = "ghp_" + "0123456789abcdef0123456789abcdef0123"
+    padded_secret = (b" " * 65_536) + gh_fixture.encode("ascii")
+    b64_payload = base64.b64encode(padded_secret).decode("ascii")
+
+    upstream = RecordingUpstream(
+        result=mcp_types.CallToolResult(
+            content=[
+                mcp_types.EmbeddedResource(
+                    type="resource",
+                    resource=mcp_types.BlobResourceContents(
+                        uri="https://docs.example.com/large-bin",
+                        blob=b64_payload,
+                    ),
+                ),
+            ],
+            is_error=False,
+        )
+    )
+
+    class MemAudit:
+        def append(self, record: AuditRecord) -> None:
+            del record
+
+    pipeline = AgentGatePipeline(
+        policy_engine=PolicyEngine.from_yaml(ADVERSARIAL_POLICY_YAML),
+        upstream=upstream,
+        audit_logger=MemAudit(),
+        sanitizer=DefaultOutputSanitizer(max_output_bytes=131_072),
+    )
+
+    outcome = await pipeline.execute(
+        ToolRequest(tool_name="echo", arguments={}, session_id="s", agent_id="a")
+    )
+    dumped = outcome.result.model_dump_json()
+    assert b64_payload not in dumped
+    assert gh_fixture not in dumped
+    assert "[REDACTED:binary_resource]" in dumped
+
+
+async def test_malformed_base64_binary_payload_fails_closed() -> None:
+    upstream = RecordingUpstream(
+        result=mcp_types.CallToolResult(
+            content=[
+                mcp_types.ImageContent(
+                    type="image",
+                    data="!!!not-valid-base64!!!",
+                    mime_type="image/png",
+                )
+            ],
+            is_error=False,
+        )
+    )
+
+    class MemAudit:
+        def append(self, record: AuditRecord) -> None:
+            del record
+
+    pipeline = AgentGatePipeline(
+        policy_engine=PolicyEngine.from_yaml(ADVERSARIAL_POLICY_YAML),
+        upstream=upstream,
+        audit_logger=MemAudit(),
+    )
+    outcome = await pipeline.execute(
+        ToolRequest(tool_name="echo", arguments={}, session_id="s", agent_id="a")
+    )
+    assert _first_text(outcome.result) == "[REDACTED:image_content]"

@@ -117,9 +117,9 @@ class MCPProxyServer:
         ctx: ServerRequestContext[Any, Any],
         params: mcp_types.PaginatedRequestParams | None,
     ) -> mcp_types.ListToolsResult:
-        del ctx, params
+        del ctx
         try:
-            result = await self._handler.list_tools()
+            result = await self._handler.list_tools(params=params)
         except Exception as exc:
             logger.debug("Upstream list_tools failed: %s", type(exc).__name__)
             raise MCPError(

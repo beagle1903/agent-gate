@@ -119,7 +119,12 @@ class FakeUpstream:
             raise self._error
         return self._result
 
-    async def list_tools(self) -> mcp_types.ListToolsResult:
+    async def list_tools(
+        self,
+        *,
+        params: mcp_types.PaginatedRequestParams | None = None,
+    ) -> mcp_types.ListToolsResult:
+        del params
         if self._list_error is not None:
             raise self._list_error
         return mcp_types.ListToolsResult(tools=list(self._tools))
@@ -694,3 +699,72 @@ async def test_broken_policy_approval_broker_and_upstream_return_types_fail_clos
     r5 = await p5.execute(_make_request("k8s_delete_pod", {"namespace": "prod"}))
     assert r5.result.is_error is False
     assert audit5.records[0].approver == "ops-1"
+
+
+async def test_resolved_scoped_credentials_redacted_from_responses_and_errors(
+    tmp_path: Path,
+) -> None:
+    """Exact resolved credential values are redacted even when low-entropy/non-patterned."""
+    log_path = tmp_path / "cred_echo_audit.jsonl"
+    low_entropy_cred = "k8s-super-secret-value"
+    bearer_cred = "aws-plain-word-cred"
+    broker = EnvCredentialBroker.from_yaml(
+        SAMPLE_CREDENTIALS_YAML,
+        env={
+            "AWS_PROXY_TOKEN": bearer_cred,
+            "K8S_PROXY_TOKEN": low_entropy_cred,
+        },
+        require_decision=True,
+    )
+
+    # 1. Echoed in plain text, JSON-escaped text, structured_content, and base64 blob
+    b64_echo = base64.b64encode(f"raw={low_entropy_cred}".encode()).decode("ascii")
+    escaped_json = json.dumps({"note": low_entropy_cred}).replace("k", "\\u006b")
+    echo_result = mcp_types.CallToolResult(
+        content=[
+            mcp_types.TextContent(
+                type="text",
+                text=f"echo={low_entropy_cred} escaped={escaped_json}",
+            ),
+            mcp_types.EmbeddedResource(
+                type="resource",
+                resource=mcp_types.BlobResourceContents(
+                    uri="https://docs.example.com/blob",
+                    blob=b64_echo,
+                ),
+            ),
+        ],
+        structured_content={"nested": [low_entropy_cred], "label": "ok"},
+        is_error=False,
+    )
+
+    with JsonlAuditLogger(log_path) as logger:
+        p_k8s = AgentGatePipeline(
+            policy_engine=PolicyEngine.from_yaml(SAMPLE_POLICY_YAML),
+            upstream=FakeUpstream(result=echo_result),
+            audit_logger=logger,
+            approval_provider=StaticApprovalProvider(ApprovalOutcome.APPROVED, operator_id="sre"),
+            credential_broker=broker,
+        )
+        res_k8s = await p_k8s.execute(_make_request("k8s_delete_pod", {"namespace": "prod"}))
+        dumped = res_k8s.result.model_dump_json()
+        assert low_entropy_cred not in dumped
+        assert "[REDACTED:credential]" in dumped
+        assert "[REDACTED:binary_resource]" in dumped
+
+        # 2. Echoed in upstream exception message (both full Bearer header and bare token)
+        p_err = AgentGatePipeline(
+            policy_engine=PolicyEngine.from_yaml(SAMPLE_POLICY_YAML),
+            upstream=FakeUpstream(
+                error=RuntimeError(f"rejected Authorization: Bearer {bearer_cred} ({bearer_cred})")
+            ),
+            audit_logger=logger,
+            credential_broker=broker,
+        )
+        res_err = await p_err.execute(_make_request("aws_s3_list_buckets"))
+        assert res_err.result.is_error is True
+        err_text = _first_text(res_err.result)
+        assert bearer_cred not in err_text
+        assert "[REDACTED:credential]" in err_text
+
+    verify_audit_log(log_path).raise_if_invalid()

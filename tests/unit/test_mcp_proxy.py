@@ -671,3 +671,91 @@ async def test_cli_stdio_end_to_end_subprocess_proxy(tmp_path: Path) -> None:
     report = verify_audit_log(audit_file)
     report.raise_if_invalid()
     assert report.record_count == 5
+
+
+async def test_proxy_preserves_list_tools_pagination_cursors(tmp_path: Path) -> None:
+    """Verify tools/list forwards pagination cursors to upstream and returns later pages."""
+    log_path = tmp_path / "paginated_audit.jsonl"
+    page1_tools = [
+        mcp_types.Tool(
+            name="tool_page_1", description="First page", input_schema={"type": "object"}
+        )
+    ]
+    page2_tools = [
+        mcp_types.Tool(
+            name="tool_page_2", description="Second page", input_schema={"type": "object"}
+        )
+    ]
+    seen_cursors: list[str | None] = []
+
+    async def on_list_tools(
+        ctx: ServerRequestContext[Any, Any],
+        params: mcp_types.PaginatedRequestParams | None,
+    ) -> mcp_types.ListToolsResult:
+        del ctx
+        cursor = params.cursor if params is not None else None
+        seen_cursors.append(cursor)
+        if cursor is None:
+            return mcp_types.ListToolsResult(tools=page1_tools, next_cursor="cursor-page-2")
+        if cursor == "cursor-page-2":
+            return mcp_types.ListToolsResult(tools=page2_tools, next_cursor=None)
+        return mcp_types.ListToolsResult(tools=[], next_cursor=None)
+
+    async def on_call_tool(
+        ctx: ServerRequestContext[Any, Any],
+        params: mcp_types.CallToolRequestParams,
+    ) -> mcp_types.CallToolResult:
+        del ctx, params
+        return mcp_types.CallToolResult(
+            content=[mcp_types.TextContent(type="text", text="ok")],
+            is_error=False,
+        )
+
+    upstream_srv = Server(
+        "paginated-upstream",
+        on_list_tools=on_list_tools,
+        on_call_tool=on_call_tool,
+    )
+
+    with JsonlAuditLogger(log_path) as audit_logger:
+        async with (
+            create_client_server_memory_streams() as (up_client_streams, up_server_streams),
+            create_client_server_memory_streams() as (down_client_streams, down_server_streams),
+            anyio.create_task_group() as tg,
+        ):
+            tg.start_soon(
+                upstream_srv.run,
+                up_server_streams[0],
+                up_server_streams[1],
+                upstream_srv.create_initialization_options(),
+            )
+            async with ClientSession(
+                up_client_streams[0], up_client_streams[1], validate_tool_results=False
+            ) as up_session:
+                await up_session.initialize()
+                upstream = MCPUpstreamClient.from_session(up_session, supports_headers=False)
+                pipeline = AgentGatePipeline(
+                    policy_engine=PolicyEngine.from_yaml(E2E_POLICY_YAML),
+                    upstream=upstream,
+                    audit_logger=audit_logger,
+                )
+                proxy = MCPProxyServer(pipeline)
+                tg.start_soon(proxy.serve_streams, down_server_streams[0], down_server_streams[1])
+
+                async with ClientSession(
+                    down_client_streams[0], down_client_streams[1], validate_tool_results=False
+                ) as agent:
+                    await agent.initialize()
+                    first = await agent.list_tools()
+                    assert [t.name for t in first.tools] == ["tool_page_1"]
+                    assert first.next_cursor == "cursor-page-2"
+
+                    second = await agent.list_tools(
+                        params=mcp_types.PaginatedRequestParams(cursor=first.next_cursor)
+                    )
+                    assert [t.name for t in second.tools] == ["tool_page_2"]
+                    assert second.next_cursor is None
+
+            tg.cancel_scope.cancel()
+
+    assert seen_cursors == [None, "cursor-page-2"]

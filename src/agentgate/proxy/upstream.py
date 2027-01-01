@@ -188,10 +188,14 @@ class MCPUpstreamClient:
             raise UpstreamConnectionError("Upstream MCP client is not connected.")
         return self._session
 
-    async def list_tools(self) -> mcp_types.ListToolsResult:
+    async def list_tools(
+        self,
+        *,
+        params: mcp_types.PaginatedRequestParams | None = None,
+    ) -> mcp_types.ListToolsResult:
         """Query the upstream MCP server's tool catalog without attaching scoped headers."""
         session = self._require_session()
-        return await session.list_tools()
+        return await session.list_tools(params=params)
 
     async def call_tool(
         self,
