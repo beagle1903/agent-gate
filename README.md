@@ -417,19 +417,25 @@ uv run python examples/demos/prompt_injection_demo/run_demo.py --audit-log ./aud
 
 ### Step 2: Inspect & Verify the Hash-Chained Audit Log
 
-Verify the cryptographic SHA-256 hash chain and view the decision table:
+Verify the cryptographic SHA-256 hash chain and view the decision table (note the printed `Head hash` if you want to anchor completeness checks):
 
 ```bash
 uv run python examples/demos/prompt_injection_demo/verify_audit.py audit.jsonl
+
+# Anchor verification against a previously recorded head hash to detect tail rollback
+uv run python examples/demos/prompt_injection_demo/verify_audit.py audit.jsonl --expected-head-hash <SAVED_HEAD_HASH>
 ```
 
 Or verify programmatically via `agentgate.audit.verify_audit_log`:
 
 ```bash
-uv run python -c "from agentgate.audit import verify_audit_log; r = verify_audit_log('audit.jsonl'); r.raise_if_invalid(); print(f'OK: {r.record_count} records, head={r.head_hash}')"
+uv run python -c "from agentgate.audit import verify_audit_log; r = verify_audit_log('audit.jsonl', expected_head_hash='<SAVED_HEAD_HASH>'); r.raise_if_invalid(); print(f'OK: {r.record_count} records, head={r.head_hash}')"
 ```
 
-If any line in `audit.jsonl` is edited, deleted, reordered, or truncated, `verify_audit.py` exits non-zero and pinpoints the exact tampered line and failure kind (`hash_mismatch`, `chain_break`, `incomplete_line`, or `head_mismatch`).
+Tamper detection guarantees:
+
+- **Without an anchored head hash:** verifies prefix integrity — detects modified fields (`hash_mismatch`), deleted, reordered, or spliced earlier records (`chain_break`), and partial/unterminated lines (`incomplete_line`).
+- **With `--expected-head-hash` / `expected_head_hash`:** also detects **tail rollback** (deleting one or more complete records from the end of `audit.jsonl`, which would otherwise remain a valid prefix) via `head_mismatch`.
 
 ### Optional: Run `agentgate` CLI Directly in Front of the Mock MCP Server
 

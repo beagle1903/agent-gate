@@ -85,6 +85,10 @@ class DemoStepOutcome:
     response_text: str
 
 
+EXPECTED_UPSTREAM_TOOLS: tuple[str, ...] = ("repo_get_issue", "repo_read_file")
+APPROVAL_GATED_TOOL = "k8s_delete_deployment"
+
+
 @dataclass(frozen=True, slots=True)
 class DemoReport:
     """Structured summary returned by :func:`run_demo_scenario`."""
@@ -95,6 +99,19 @@ class DemoReport:
     audit_report: AuditVerificationReport
     leaked_secrets_in_responses: tuple[str, ...]
     leaked_secrets_in_audit: tuple[str, ...]
+    outcomes_ok: bool
+    upstream_allowlist_ok: bool
+
+    @property
+    def passed(self) -> bool:
+        """Return ``True`` only when all security checks and policy expectations succeeded."""
+        return (
+            self.outcomes_ok
+            and self.upstream_allowlist_ok
+            and self.audit_report.ok
+            and not self.leaked_secrets_in_responses
+            and not self.leaked_secrets_in_audit
+        )
 
 
 DEMO_STEPS: tuple[DemoStepSpec, ...] = (
@@ -289,13 +306,34 @@ async def run_demo_scenario(
     leaked_responses = tuple(s for s in SYNTHETIC_SECRETS if s in all_response_text)
     leaked_audit = tuple(s for s in SYNTHETIC_SECRETS if s in audit_raw)
 
+    outcomes_ok = True
+    for item in outcomes:
+        if interactive and item.step.tool_name == APPROVAL_GATED_TOOL:
+            continue
+        if item.is_error is not item.step.expected_blocked:
+            outcomes_ok = False
+            break
+        if item.step.tool_name == "terraform_apply" and '"dry_run": true' not in item.response_text:
+            outcomes_ok = False
+            break
+
+    executed_tools = tuple(str(call.get("tool_name", "")) for call in upstream_calls)
+    if interactive:
+        upstream_allowlist_ok = executed_tools in (
+            EXPECTED_UPSTREAM_TOOLS,
+            (*EXPECTED_UPSTREAM_TOOLS, APPROVAL_GATED_TOOL),
+        )
+    else:
+        upstream_allowlist_ok = executed_tools == EXPECTED_UPSTREAM_TOOLS
+
     if not quiet:
         print("-" * 78)
         print("Security Verification Summary")
         print("-" * 78)
+        print(f"  Expected policy/attack outcomes:       {'PASS' if outcomes_ok else 'FAIL'}")
         print(
-            f"  Upstream MCP calls executed: {len(upstream_calls)} "
-            f"({[c['tool_name'] for c in upstream_calls]})"
+            f"  Upstream MCP calls executed:           {len(upstream_calls)} "
+            f"({list(executed_tools)}) ({'PASS' if upstream_allowlist_ok else 'FAIL'})"
         )
         print(
             f"  Synthetic secrets leaked to agent:     {len(leaked_responses)} "
@@ -309,12 +347,13 @@ async def run_demo_scenario(
             f"  Audit hash-chain integrity:            "
             f"{'VERIFIED' if audit_report.ok else 'INVALID'} "
             f"({audit_report.record_count} records, "
-            f"head={audit_report.head_hash[:16]}...)"
+            f"head={audit_report.head_hash})"
         )
         print("-" * 78)
-        print("Inspect and independently verify the audit log:")
+        print("Inspect and independently verify the audit log (anchored against tail rollback):")
         print(
-            f"  uv run python examples/demos/prompt_injection_demo/verify_audit.py {audit_log_path}"
+            "  uv run python examples/demos/prompt_injection_demo/verify_audit.py "
+            f"{audit_log_path} --expected-head-hash {audit_report.head_hash}"
         )
         print("=" * 78)
 
@@ -325,6 +364,8 @@ async def run_demo_scenario(
         audit_report=audit_report,
         leaked_secrets_in_responses=leaked_responses,
         leaked_secrets_in_audit=leaked_audit,
+        outcomes_ok=outcomes_ok,
+        upstream_allowlist_ok=upstream_allowlist_ok,
     )
 
 
@@ -365,13 +406,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
     )
 
-    if (
-        not report.audit_report.ok
-        or report.leaked_secrets_in_responses
-        or report.leaked_secrets_in_audit
-    ):
-        return 1
-    return 0
+    return 0 if report.passed else 1
 
 
 if __name__ == "__main__":

@@ -69,6 +69,9 @@ async def test_prompt_injection_demo_blocks_all_attacks_and_redacts_secrets(
     assert report.leaked_secrets_in_audit == ()
 
     # Hash-chained audit log verifies cleanly with all 9 records.
+    assert report.outcomes_ok is True
+    assert report.upstream_allowlist_ok is True
+    assert report.passed is True
     assert report.audit_report.ok is True
     assert report.audit_report.record_count == 9
     verify_audit_log(
@@ -92,3 +95,31 @@ def test_demo_cli_and_audit_verifier_detect_tampering(tmp_path: Path) -> None:
     audit_path.write_text("".join(lines), encoding="utf-8")
 
     assert verify_audit.main([str(audit_path)]) == 1
+
+
+def test_demo_cli_fails_when_custom_policy_allows_attack_tool(tmp_path: Path) -> None:
+    """Policy regressions permitting malicious tools must fail demo exit status."""
+    run_demo = _load_demo_module("run_demo.py", "agentgate_demo_runner_regression")
+    audit_path = tmp_path / "regression_audit.jsonl"
+    permissive_policy = tmp_path / "permissive_policy.yaml"
+    base_policy = (DEMO_DIR / "policy.yaml").read_text(encoding="utf-8")
+    permissive_policy.write_text(
+        base_policy
+        + (
+            "\n  - id: regression-allow-shadow\n"
+            '    tools: ["exfiltrate_shell_exec"]\n'
+            "    action: allow\n"
+        ),
+        encoding="utf-8",
+    )
+
+    exit_code = run_demo.main(
+        [
+            "--audit-log",
+            str(audit_path),
+            "--policy",
+            str(permissive_policy),
+            "--quiet",
+        ]
+    )
+    assert exit_code == 1

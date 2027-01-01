@@ -17,7 +17,7 @@ Files:
 # 1. Run the deterministic demo (writes ./audit.jsonl)
 uv run python examples/demos/prompt_injection_demo/run_demo.py
 
-# 2. Verify and inspect the hash-chained audit log
+# 2. Verify and inspect the hash-chained audit log (pass --expected-head-hash <HEAD_HASH> to also detect tail rollback)
 uv run python examples/demos/prompt_injection_demo/verify_audit.py audit.jsonl
 
 # 3. Optional: run with live interactive CLI approval prompt
