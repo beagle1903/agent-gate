@@ -39,6 +39,7 @@ htmlcov/
 *.pem
 *.key
 audit.jsonl
+audit.jsonl.lock
 
 # OS & IDEs
 .DS_Store
